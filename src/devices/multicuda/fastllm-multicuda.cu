@@ -162,6 +162,11 @@ std::vector <int> FastllmMultiCudaGetSplitPoints(std::vector <int> &multiCudaCur
     int deviceNum = multiCudaCurrentDevices.size();
     unit = std::max(1, total > 0 ? std::min(unit, total) : unit);
     int nodes = total / unit;
+    // If not enough nodes to distribute across all devices, reduce unit
+    while (nodes < deviceNum && unit > 1) {
+        unit = std::max(1, unit / 2);
+        nodes = total / unit;
+    }
     int totalRatio = 0;
     if (multiCudaCurrentRatios.size() > 0) {
         for (auto &it : multiCudaCurrentRatios) {
@@ -561,13 +566,21 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 size_t rowBytes = GetGGUFRowBytes(weight, m);
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
+                } else {
+                    cudaSetDevice(deviceId);
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
-                    state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
-                                       (uint8_t*)weight.cudaData + (size_t)it.first * rowBytes,
-                                       (size_t)copyLen * rowBytes,
-                                       GetCudaMemcpyType(mallocType, 1));
+                    if (mallocType == 1 && deviceId != rootDevice) {
+                        state = cudaMemcpyPeer((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes, deviceId,
+                                               (uint8_t*)weight.cudaData + (size_t)it.first * rowBytes, rootDevice,
+                                               (size_t)copyLen * rowBytes);
+                    } else {
+                        state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
+                                           (uint8_t*)weight.cudaData + (size_t)it.first * rowBytes,
+                                           (size_t)copyLen * rowBytes,
+                                           GetCudaMemcpyType(mallocType, 1));
+                    }
                     if (state != cudaSuccess) {
                         break;
                     }
@@ -580,8 +593,8 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 }
             } else {
                 for (auto &it : div) {
-                    state = cudaMemcpy((uint8_t*)deviceWeightData + curLen * m * weight.unitSize / weight.unitSizeDiv, 
-                                        (uint8_t*)weight.cudaData + it.first * m * weight.unitSize / weight.unitSizeDiv, 
+                    state = cudaMemcpy((uint8_t*)deviceWeightData + curLen * m * weight.unitSize / weight.unitSizeDiv,
+                                        (uint8_t*)weight.cudaData + it.first * m * weight.unitSize / weight.unitSizeDiv,
                                         (it.second - it.first) * m * weight.unitSize / weight.unitSizeDiv, GetCudaMemcpyType(mallocType, 1));
                     if (state != cudaSuccess) {
                         break;
@@ -613,6 +626,8 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 size_t dstOffsetBytes = 0;
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
+                } else {
+                    cudaSetDevice(deviceId);
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;

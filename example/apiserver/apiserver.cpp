@@ -229,13 +229,22 @@ struct HttpRequest {
                 break;
             }
             if (buffer[0] == '\r' && buffer[1] == '\n') {
+                buffer += 2; // skip \r\n
                 if (headers.find("Content-Length") != headers.end()) {
-                    if (size - ((long long)(buffer - old)) - 2 >= atoi(headers["Content-Length"].c_str())) {
+                    if (size - ((long long)(buffer - old)) >= atoi(headers["Content-Length"].c_str())) {
+                        return true;
+                    } else {
+                        return false;
+                    }
+                } else if (headers.find("content-length") != headers.end()) {
+                    if (size - ((long long)(buffer - old)) >= atoi(headers["content-length"].c_str())) {
                         return true;
                     } else {
                         return false;
                     }
                 }
+                // no Content-Length, break and use what we have
+                break;
             } else {
                 std::string key;
                 ToNext(buffer, ":", key);
@@ -306,13 +315,15 @@ struct WorkQueue {
                     printf("totalQueryNumber = %d\n", ts->totalQueryNumber);
 //printf("activate = %d, q.size() = %d\n", ts->activateQueryNumber, (int) ts->q.size());
 
-                    std::thread *t = new std::thread([](WorkQueue *ts, WorkNode *now) {
+                    std::thread t([=] {
                         ts->Deal(now);
                         printf("Response client %d finish\n", now->client);
                         ts->locker.lock();
                         ts->activateQueryNumber--;
                         ts->locker.unlock();
-                    }, ts, now);
+                        delete now;
+                    });
+                    t.detach();
                 }
             }
         }, this);
@@ -733,13 +744,38 @@ int main(int argc, char** argv) {
             exit(-1);
         }
 
+        // Set 5-second read timeout to prevent blocking forever
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
         int size = 0;
         while (true) {
             int cur = read(client, buff + size, sizeof(buff) - size);
-            size += cur;
-            if (httpChecker.IsValid(buff, size)) {
+            printf("read return %d, size=%d, errno=%d\n", cur, size, errno);
+            fflush(stdout);
+            if (cur <= 0) {
+                if (size > 0 && httpChecker.IsValid(buff, size)) {
+                    printf("IsValid=true, using partial\n");
+                    fflush(stdout);
+                    break;
+                }
+                printf("closing client (read=%d, size=%d)\n", cur, size);
+                fflush(stdout);
+                close(client);
+                client = -1;
                 break;
             }
+            size += cur;
+            if (httpChecker.IsValid(buff, size)) {
+                printf("IsValid=true after %d bytes\n", size);
+                fflush(stdout);
+                break;
+            }
+        }
+        if (client == -1) {
+            continue;
         }
         buff[size] = 0;
 

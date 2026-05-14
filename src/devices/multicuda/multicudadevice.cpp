@@ -3253,6 +3253,14 @@ namespace fastllm {
 
         PrepareMultiCudaReplicatedData(input, devices, true);
         DivisionScheme divisionScheme = BuildMultiCudaRowSplitScheme(weight, devices, ratios);
+
+        // If any device gets 0 elements, the weight is too small to split across devices
+        { bool canSplit = true;
+        for (int d : devices) { int len = 0;
+            for (auto &it : divisionScheme[d]) len += it.second - it.first;
+            if (len <= 0) { canSplit = false; break; } }
+        if (!canSplit) return false; }
+
         SplitMultiCudaWeight(weight, bias, devices, divisionScheme, 0);
 
         DoCudaLinearReshape(input, weight, output);
@@ -3387,6 +3395,10 @@ auto st = std::chrono::system_clock::now();
 // printf("row spend %f s.\n", GetSpan(st, std::chrono::system_clock::now()));
                 return;
             }
+            // Weight too small to split; fall back to replicated execution
+            if (RunMultiCudaReplicatedLinear(input, weight, bias, output)) {
+                return;
+            }
         }
         if (isColumnLinear) {
             if (RunMultiCudaColumnLinear(input, weight, bias, output, keepTpReplicated)) {
@@ -3415,6 +3427,11 @@ auto st = std::chrono::system_clock::now();
             int deviceId = devices[i];
             divisionScheme[deviceId].push_back(std::make_pair(st, end));
         }
+        { bool canSplit = true;
+        for (int d : devices) { int len = 0;
+            for (auto &it : divisionScheme[d]) len += it.second - it.first;
+            if (len <= 0) { canSplit = false; break; } }
+        if (!canSplit) return; }
         SplitMultiCudaWeight(weight, bias, devices, divisionScheme, 0);
         Data curOutput;
         EnsureReplicatedMultiCudaTensor(input, devices, true);
