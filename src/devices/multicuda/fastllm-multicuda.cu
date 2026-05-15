@@ -183,6 +183,11 @@ std::vector <int> FastllmMultiCudaGetSplitPoints(std::vector <int> &multiCudaCur
             curRatio = multiCudaCurrentRatios[multiCudaCurrentDevices[i]];
         }
         int now = std::max(1, nodes * curRatio / totalRatio) * unit;
+        if (cur >= total) {
+            now = 0;
+        } else {
+            now = std::min(now, total - cur);
+        }
         int end = (i == deviceNum - 1 ? total : cur + now);
         ret.push_back(cur);
         if (i == deviceNum - 1) {

@@ -3755,6 +3755,37 @@ auto st = std::chrono::system_clock::now();
 
             divisionSchemeO[deviceId].push_back(std::make_pair(st * group * vDim, end * group * vDim));
         }
+
+        // If not enough KV heads to split across all devices, cap to valid devices
+        { bool canSplit = true;
+        for (int i = 0; i < (int)devices.size(); i++) {
+            if (points[i] >= kvNum || points[i + 1] <= points[i]) { canSplit = false; break; }
+        }
+        if (!canSplit) {
+            int validCount = 0;
+            for (int i = 0; i < (int)devices.size(); i++) {
+                if (points[i] < kvNum && points[i + 1] > points[i]) validCount = i + 1;
+                else break;
+            }
+            if (validCount <= 0) return;
+            devices.resize(validCount);
+            ratios.clear();
+            for (int d : devices) ratios[d] = 1;
+            points = FastllmMultiCudaGetSplitPoints(devices, ratios, kvNum, headUnit);
+            divisionScheme.clear();
+            divisionSchemeO.clear();
+            int qgap = qNum * headDim, qkgap = (qNum + kvNum) * headDim;
+            for (int i = 0; i < (int)devices.size(); i++) {
+                int st = points[i], end = points[i + 1];
+                int deviceId = devices[i];
+                divisionScheme[deviceId].push_back(std::make_pair(st * group * headDim, end * group * headDim));
+                divisionScheme[deviceId].push_back(std::make_pair(qgap + st * headDim, qgap + end * headDim));
+                divisionScheme[deviceId].push_back(std::make_pair(qkgap + st * headDim, qkgap + end * headDim));
+                divisionSchemeO[deviceId].push_back(std::make_pair(st * group * vDim, end * group * vDim));
+            }
+            FastllmInitNccl(devices);
+        } }
+
         SplitMultiCudaWeight(weight0, bias0, devices, divisionScheme, 0);
         SplitMultiCudaWeight(weight1, bias1, devices, divisionSchemeO, 1);
         if (doQKNorm) {
