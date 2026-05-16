@@ -408,14 +408,14 @@ __device__ float softplus(float x) {
 __global__ void FastllmMambaSoftplusKernel(float* inputData, float *outputData, float *aLog, float *dtBias, int channels) {
     int o = blockIdx.x;
     for (int i = threadIdx.x; i < channels; i += blockDim.x) {
-        outputData[o * channels + i] = -expf((double)aLog[i]) * softplus(inputData[o * channels + i] + dtBias[i]);
+        outputData[o * channels + i] = -expf(aLog[i]) * softplus(inputData[o * channels + i] + dtBias[i]);
     }
 }
 
 __global__ void FastllmMambaSoftplusKernel(half* inputData, half *outputData, float *aLog, float *dtBias, int channels) {
     int o = blockIdx.x;
     for (int i = threadIdx.x; i < channels; i += blockDim.x) {
-        outputData[o * channels + i] = __float2half(-exp((double)aLog[i]) * softplus(__half2float(inputData[o * channels + i]) + dtBias[i]));
+        outputData[o * channels + i] = __float2half(-expf(aLog[i]) * softplus(__half2float(inputData[o * channels + i]) + dtBias[i]));
     }
 }
 
@@ -426,7 +426,7 @@ __global__ void FastllmSigmoidMambaSoftplusKernel(float *sigmoidData, const floa
         int idx = o * channels + i;
         float x = sigmoidData[idx];
         sigmoidData[idx] = 1.0f / (1.0f + expf(-x));
-        softplusOutputData[idx] = -expf((double)aLog[i]) * softplus(softplusInputData[idx] + dtBias[i]);
+        softplusOutputData[idx] = -expf(aLog[i]) * softplus(softplusInputData[idx] + dtBias[i]);
     }
 }
 

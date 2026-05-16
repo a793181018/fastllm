@@ -567,6 +567,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const uint8_t * __restrict__ sc,
     const uint8_t * __restrict__ m, const half2 & dm5, const float * __restrict__ d8) {
 
+#if __CUDA_ARCH__ >= 610
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 
@@ -592,6 +593,68 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const float2 dm5f = __half22float2(dm5);
 
     return dm5f.x*sumf_d - dm5f.y*sumf_m;
+#else
+    // P100 (CC 6.0) optimized path: use half2 FMA instead of software-emulated DP4A
+    // P100 has no DP4A hardware, and FP16 ops run at 2x FP32 throughput on CUDA cores
+    const float2 dm5f = __half22float2(dm5);
+    half2 sum2 = __float2half2_rn(0.0f);
+
+#pragma unroll
+    for (int i = 0; i < QR5_K; ++i) {
+        const float d8i = d8[i];
+        const float q5_scale = dm5f.x * (float)sc[i];
+        const float q5_bias  = dm5f.y * (float)m[i];
+
+        // Extract 4 Q5_K values from vl/vh (5-bit each, packed in ints)
+        const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
+        const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
+        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+        const int v0i = vl0i | vh0i;
+        const int v1i = vl1i | vh1i;
+
+        const int8_t * q5_0 = (const int8_t *)&v0i;
+        const int8_t * q5_1 = (const int8_t *)&v1i;
+        const int8_t * q8_0 = (const int8_t *)&u[2*i+0];
+        const int8_t * q8_1 = (const int8_t *)&u[2*i+1];
+
+        // Process 4 elements from q5_0/q8_0 as 2 half2 FMA pairs
+        half2 q5_a = __halves2half2(
+            __float2half(q5_scale * (float)(int)q5_0[0] - q5_bias),
+            __float2half(q5_scale * (float)(int)q5_0[1] - q5_bias));
+        half2 q8_a = __halves2half2(
+            __float2half(d8i * (float)(int)q8_0[0]),
+            __float2half(d8i * (float)(int)q8_0[1]));
+        sum2 = __hfma2(q5_a, q8_a, sum2);
+
+        half2 q5_b = __halves2half2(
+            __float2half(q5_scale * (float)(int)q5_0[2] - q5_bias),
+            __float2half(q5_scale * (float)(int)q5_0[3] - q5_bias));
+        half2 q8_b = __halves2half2(
+            __float2half(d8i * (float)(int)q8_0[2]),
+            __float2half(d8i * (float)(int)q8_0[3]));
+        sum2 = __hfma2(q5_b, q8_b, sum2);
+
+        // Process 4 elements from q5_1/q8_1 as 2 half2 FMA pairs
+        half2 q5_c = __halves2half2(
+            __float2half(q5_scale * (float)(int)q5_1[0] - q5_bias),
+            __float2half(q5_scale * (float)(int)q5_1[1] - q5_bias));
+        half2 q8_c = __halves2half2(
+            __float2half(d8i * (float)(int)q8_1[0]),
+            __float2half(d8i * (float)(int)q8_1[1]));
+        sum2 = __hfma2(q5_c, q8_c, sum2);
+
+        half2 q5_d = __halves2half2(
+            __float2half(q5_scale * (float)(int)q5_1[2] - q5_bias),
+            __float2half(q5_scale * (float)(int)q5_1[3] - q5_bias));
+        half2 q8_d = __halves2half2(
+            __float2half(d8i * (float)(int)q8_1[2]),
+            __float2half(d8i * (float)(int)q8_1[3]));
+        sum2 = __hfma2(q5_d, q8_d, sum2);
+    }
+
+    return __low2float(sum2) + __high2float(sum2);
+#endif
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
@@ -618,11 +681,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     uint16_t aux[2];
     const int j = bq8_offset/2;
     if (j < 2) {
-        aux[0] = scales[j+0] & 0x3f3f;
-        aux[1] = scales[j+2] & 0x3f3f;
+        aux[0] = __ldg(scales + j + 0) & 0x3f3f;
+        aux[1] = __ldg(scales + j + 2) & 0x3f3f;
     } else {
-        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
-        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
+        const uint16_t s_j2 = __ldg(scales + j + 2);
+        aux[0] = (s_j2 & 0x0f0f) | ((__ldg(scales + j - 2) & 0xc0c0) >> 2);
+        aux[1] = ((s_j2 >> 4) & 0x0f0f) | ((__ldg(scales + j) & 0xc0c0) >> 2);
     }
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
@@ -1062,7 +1126,7 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
             mul_mat_vec_q_cuda_T<GGML_TYPE_Q5_1, 1, OType>(src0_dd_i, src1_ddq_i, dst_dd_i, ids_data, ne00, row_diff, src1_padded_row_size, src1_ncols, nrows_dst, ne2, nb02, nb12, nb2, ids_nb0, stream);
             break;
         case GGML_TYPE_Q5_K:
-            mul_mat_vec_q_cuda_T<GGML_TYPE_Q5_K, 1, OType>(src0_dd_i, src1_ddq_i, dst_dd_i, ids_data, ne00, row_diff, src1_padded_row_size, src1_ncols, nrows_dst, ne2, nb02, nb12, nb2, ids_nb0, stream);
+            mul_mat_vec_q_cuda_T<GGML_TYPE_Q5_K, 4, OType>(src0_dd_i, src1_ddq_i, dst_dd_i, ids_data, ne00, row_diff, src1_padded_row_size, src1_ncols, nrows_dst, ne2, nb02, nb12, nb2, ids_nb0, stream);
             break;
         case GGML_TYPE_Q6_K:
             mul_mat_vec_q_cuda_T<GGML_TYPE_Q6_K, 1, OType>(src0_dd_i, src1_ddq_i, dst_dd_i, ids_data, ne00, row_diff, src1_padded_row_size, src1_ncols, nrows_dst, ne2, nb02, nb12, nb2, ids_nb0, stream);
@@ -1501,8 +1565,13 @@ static __global__ void dequantize_block_q5_K(const void * __restrict__ vx, dst_t
     const float dall = __low2half(x[i].dm);
     const float dmin = __high2half(x[i].dm);
 
-    const uint8_t * ql = x[i].qs + 32*il + 2*ir;
-    const uint8_t * qh = x[i].qh + 2*ir;
+    // Vectorized load: uint16_t loads 2 bytes at once
+    const uint16_t ql_val = *(const uint16_t *)(x[i].qs + 32*il + 2*ir);
+    const uint16_t qh_val = *(const uint16_t *)(x[i].qh + 2*ir);
+    const uint8_t ql0 = (uint8_t)(ql_val & 0xFF);
+    const uint8_t ql1 = (uint8_t)(ql_val >> 8);
+    const uint8_t qh0 = (uint8_t)(qh_val & 0xFF);
+    const uint8_t qh1 = (uint8_t)(qh_val >> 8);
 
     uint8_t sc, m;
     get_scale_min_k4(is + 0, x[i].scales, sc, m);
@@ -1511,11 +1580,11 @@ static __global__ void dequantize_block_q5_K(const void * __restrict__ vx, dst_t
     const float d2 = dall * sc; const float m2 = dmin * m;
 
     uint8_t   hm  = 1 << (2*il);
-    y[ 0] = DequantizeCast<dst_t>::cast(d1 * ((ql[ 0] & 0xF) + (qh[ 0] & hm ? 16 : 0)) - m1);
-    y[ 1] = DequantizeCast<dst_t>::cast(d1 * ((ql[ 1] & 0xF) + (qh[ 1] & hm ? 16 : 0)) - m1);
+    y[ 0] = DequantizeCast<dst_t>::cast(d1 * ((ql0 & 0xF) + (qh0 & hm ? 16 : 0)) - m1);
+    y[ 1] = DequantizeCast<dst_t>::cast(d1 * ((ql1 & 0xF) + (qh1 & hm ? 16 : 0)) - m1);
     hm <<= 1;
-    y[32] = DequantizeCast<dst_t>::cast(d2 * ((ql[ 0] >>  4) + (qh[ 0] & hm ? 16 : 0)) - m2);
-    y[33] = DequantizeCast<dst_t>::cast(d2 * ((ql[ 1] >>  4) + (qh[ 1] & hm ? 16 : 0)) - m2);
+    y[32] = DequantizeCast<dst_t>::cast(d2 * ((ql0 >>  4) + (qh0 & hm ? 16 : 0)) - m2);
+    y[33] = DequantizeCast<dst_t>::cast(d2 * ((ql1 >>  4) + (qh1 & hm ? 16 : 0)) - m2);
 }
 
 template<typename dst_t>

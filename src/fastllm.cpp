@@ -3075,7 +3075,7 @@ namespace fastllm {
         this->weight[key].name = std::string(key);
         Data &data = this->weight[key];
         data.weightType = weightType;
-        data.isModelWeight = true;
+       // data.isModelWeight = true;
         data.UpdateUnitSize();
         data.Allocate();
         if (dataType == oriDataType) {
