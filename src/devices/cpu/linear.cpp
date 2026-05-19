@@ -737,6 +737,24 @@ namespace fastllm {
     extern bool LinearBFloat16NVFP4_AVX2_Kernel(uint16_t *inputData, uint8_t *weightData, float *biasData, float *outputData,
         int n, int m, int k, int st, int end, int blockK, int blockM, float *scales,
         int ks, int ms);
+    extern bool LinearFloat32NVFP4E8M0_AVX512BF16_Kernel(float *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM, uint8_t *scaleBytes,
+        int ks, int ms);
+    extern bool LinearFloat32NVFP4E8M0_AVX512F_Kernel(float *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM, uint8_t *scaleBytes,
+        int ks, int ms);
+    extern bool LinearFloat32NVFP4E8M0_AVX2_Kernel(float *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM, uint8_t *scaleBytes,
+        int ks, int ms);
+    extern bool LinearBFloat16NVFP4E8M0_AVX512BF16_Kernel(uint16_t *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM, uint8_t *scaleBytes,
+        int ks, int ms);
+    extern bool LinearBFloat16NVFP4E8M0_AVX512F_Kernel(uint16_t *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM, uint8_t *scaleBytes,
+        int ks, int ms);
+    extern bool LinearBFloat16NVFP4E8M0_AVX2_Kernel(uint16_t *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM, uint8_t *scaleBytes,
+        int ks, int ms);
 
     void MultiThreadLinearBFloat16FP8E4M3Op::Run() {
         static struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
@@ -938,142 +956,251 @@ namespace fastllm {
         return table[v & 0xF];
     }
 
-#ifdef __AVX2__
-    static inline __m256 _mm256_nvfp4_to_fp32_ps(const uint8_t *packed) {
-        uint32_t v;
-        memcpy(&v, packed, sizeof(uint32_t));
-        __m128i bytes = _mm_cvtsi32_si128(static_cast<int>(v));
-        const __m128i lowMask = _mm_set1_epi8(0x0F);
-        __m128i low = _mm_and_si128(bytes, lowMask);
-        __m128i high = _mm_and_si128(_mm_srli_epi16(bytes, 4), lowMask);
-        __m128i interleaved = _mm_unpacklo_epi8(low, high);
-
-        __m256i fp4 = _mm256_cvtepu8_epi32(interleaved);
-        __m256i sign = _mm256_slli_epi32(_mm256_and_si256(fp4, _mm256_set1_epi32(0x8)), 28);
-        __m256i body = _mm256_and_si256(fp4, _mm256_set1_epi32(0x7));
-        __m256i exp = _mm256_slli_epi32(_mm256_add_epi32(_mm256_srli_epi32(body, 1), _mm256_set1_epi32(126)), 23);
-        __m256i mant = _mm256_slli_epi32(_mm256_and_si256(body, _mm256_set1_epi32(1)), 22);
-        mant = _mm256_andnot_si256(_mm256_cmpeq_epi32(body, _mm256_set1_epi32(1)), mant);
-        __m256i bits = _mm256_or_si256(sign, _mm256_or_si256(exp, mant));
-        bits = _mm256_andnot_si256(_mm256_cmpeq_epi32(body, _mm256_setzero_si256()), bits);
-        return _mm256_castsi256_ps(bits);
+    static inline float GetNVFP4ScaleValue_Base(const float *scales, const uint8_t *scaleBytes, size_t idx) {
+        return scales != nullptr ? scales[idx] : NVFP4E8M0ScaleToFloat(scaleBytes[idx]);
     }
-#endif
+
+    static inline uint16_t FloatToBFloat16Trunc(float v) {
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        return (uint16_t)(bits >> 16);
+    }
+
+    static void NVFP4RowsToBFloat16(
+        const uint8_t *weightData, uint16_t *bf16Weight,
+        int m, int blockK, int blockM, const float *scales, const uint8_t *scaleBytes,
+        int ms, int packedM, int st, int end
+    ) {
+        AssertInFastLLM(scales != nullptr || scaleBytes != nullptr,
+                        "NVFP4 scale data is missing.");
+        for (int row = st; row < end; row++) {
+            const uint8_t *srcRow = weightData + (size_t)row * packedM;
+            uint16_t *dstRow = bf16Weight + (size_t)(row - st) * m;
+            int scaleRow = row / blockK;
+            for (int midx = 0; midx < ms; midx++) {
+                float scale = GetNVFP4ScaleValue_Base(scales, scaleBytes, (size_t)scaleRow * ms + midx);
+                int l = midx * blockM;
+                int blockEnd = std::min(m, (midx + 1) * blockM);
+                for (; l < blockEnd; l++) {
+                    uint8_t packed = srcRow[l >> 1];
+                    uint8_t fp4 = (l & 1) ? (packed >> 4) : (packed & 0xF);
+                    dstRow[l] = FloatToBFloat16Trunc(scale * NVFP4E2M1ToFloat(fp4));
+                }
+            }
+        }
+    }
+
+    struct MultiThreadLinearBFloat16NVFP4PrefillOp : MultiThreadBaseOp {
+        uint16_t *inputData;
+        const uint8_t *weightData;
+        float *biasData, *outputData;
+        int n, m, k, blockK, blockM, ms, packedM, st, end;
+        const float *scales;
+        const uint8_t *scaleBytes;
+
+        MultiThreadLinearBFloat16NVFP4PrefillOp(
+            uint16_t *inputData, const uint8_t *weightData, float *biasData, float *outputData,
+            int n, int m, int k, int blockK, int blockM, const float *scales, const uint8_t *scaleBytes,
+            int ms, int packedM, int st, int end
+        ) : inputData(inputData), weightData(weightData), biasData(biasData), outputData(outputData),
+            n(n), m(m), k(k), blockK(blockK), blockM(blockM), ms(ms), packedM(packedM), st(st), end(end),
+            scales(scales), scaleBytes(scaleBytes) {}
+
+        void Run() override {
+            std::vector<uint16_t> bf16Weight((size_t)(end - st) * m);
+            NVFP4RowsToBFloat16(weightData, bf16Weight.data(), m, blockK, blockM,
+                                scales, scaleBytes, ms, packedM, st, end);
+            MultiThreadLinearBFloat16BFloat16Op(
+                inputData, bf16Weight.data(), biasData ? biasData + st : nullptr,
+                outputData + st, n, m, k, 0, end - st
+            ).Run();
+        }
+    };
+
+    template <int COLS, bool INPUT_BF16>
+    static inline void LinearNVFP4Cols_Base(
+        const void *inputBase, const uint8_t *weightRows, const float *biasData, float *output,
+        int outputCol, int m, int blockK, int blockM, const float *scales, const uint8_t *scaleBytes,
+        int ms, int packedM
+    ) {
+        const float *inputF32 = reinterpret_cast<const float*>(inputBase);
+        const uint16_t *inputBF16 = reinterpret_cast<const uint16_t*>(inputBase);
+        float now[COLS];
+        for (int c = 0; c < COLS; c++) {
+            now[c] = biasData ? biasData[outputCol + c] : 0.0f;
+        }
+
+        for (int midx = 0; midx < ms; midx++) {
+            float scaleVal[COLS];
+            if (outputCol / blockK == (outputCol + COLS - 1) / blockK) {
+                float v = GetNVFP4ScaleValue_Base(scales, scaleBytes, (size_t)(outputCol / blockK) * ms + midx);
+                for (int c = 0; c < COLS; c++) {
+                    scaleVal[c] = v;
+                }
+            } else {
+                for (int c = 0; c < COLS; c++) {
+                    size_t scaleIdx = (size_t)((outputCol + c) / blockK) * ms + midx;
+                    scaleVal[c] = GetNVFP4ScaleValue_Base(scales, scaleBytes, scaleIdx);
+                }
+            }
+
+            int blockEnd = std::min(m, (midx + 1) * blockM);
+            for (int l = midx * blockM; l < blockEnd; l++) {
+                float x = INPUT_BF16 ? bf16tofp32.dict[inputBF16[l]] : inputF32[l];
+                uint8_t shift = (l & 1) ? 4 : 0;
+                for (int c = 0; c < COLS; c++) {
+                    uint8_t packed = weightRows[(size_t)c * packedM + (l >> 1)];
+                    now[c] += scaleVal[c] * x * NVFP4E2M1ToFloat((packed >> shift) & 0xF);
+                }
+            }
+        }
+
+        for (int c = 0; c < COLS; c++) {
+            output[c] = now[c];
+        }
+    }
+
+    template <bool INPUT_BF16>
+    static inline void LinearNVFP4_Base_Run(
+        const void *inputData, uint8_t *weightData, float *biasData, float *outputData,
+        int n, int m, int k, int st, int end, int blockK, int blockM,
+        const float *scales, const uint8_t *scaleBytes, int ms, int packedM
+    ) {
+        for (int i = 0; i < n; i++) {
+            const void *input;
+            if constexpr (INPUT_BF16) {
+                input = reinterpret_cast<const uint16_t*>(inputData) + (size_t)i * m;
+            } else {
+                input = reinterpret_cast<const float*>(inputData) + (size_t)i * m;
+            }
+
+            int j = st;
+            for (; j + 3 < end; j += 4) {
+                LinearNVFP4Cols_Base<4, INPUT_BF16>(
+                    input, weightData + (size_t)j * packedM, biasData, outputData + (size_t)i * k + j,
+                    j, m, blockK, blockM, scales, scaleBytes, ms, packedM);
+            }
+            switch (end - j) {
+                case 0: break;
+                case 1:
+                    LinearNVFP4Cols_Base<1, INPUT_BF16>(
+                        input, weightData + (size_t)j * packedM, biasData, outputData + (size_t)i * k + j,
+                        j, m, blockK, blockM, scales, scaleBytes, ms, packedM);
+                    break;
+                case 2:
+                    LinearNVFP4Cols_Base<2, INPUT_BF16>(
+                        input, weightData + (size_t)j * packedM, biasData, outputData + (size_t)i * k + j,
+                        j, m, blockK, blockM, scales, scaleBytes, ms, packedM);
+                    break;
+                case 3:
+                    LinearNVFP4Cols_Base<3, INPUT_BF16>(
+                        input, weightData + (size_t)j * packedM, biasData, outputData + (size_t)i * k + j,
+                        j, m, blockK, blockM, scales, scaleBytes, ms, packedM);
+                    break;
+            }
+        }
+    }
 
     void MultiThreadLinearBFloat16NVFP4Op::Run() {
         int ms = (m - 1) / blockM + 1;
-        int packedM = m / 2;
+        int ks = (k - 1) / blockK + 1;
+        int packedM = (m + 1) / 2;
 
         if (cpuInstructInfo.hasAVX512BF16) {
-            if (LinearBFloat16NVFP4_AVX512BF16_Kernel(inputData, weightData, biasData, outputData,
-                n, m, k, st, end, blockK, blockM, scales, (k - 1) / blockK + 1, ms)) {
-                return;
+            if (scales != nullptr) {
+                if (LinearBFloat16NVFP4_AVX512BF16_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scales, ks, ms)) {
+                    return;
+                }
+            } else if (scaleBytes != nullptr) {
+                if (LinearBFloat16NVFP4E8M0_AVX512BF16_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scaleBytes, ks, ms)) {
+                    return;
+                }
             }
         }
         if (cpuInstructInfo.hasAVX512F) {
-            if (LinearBFloat16NVFP4_AVX512F_Kernel(inputData, weightData, biasData, outputData,
-                n, m, k, st, end, blockK, blockM, scales, (k - 1) / blockK + 1, ms)) {
-                return;
+            if (scales != nullptr) {
+                if (LinearBFloat16NVFP4_AVX512F_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scales, ks, ms)) {
+                    return;
+                }
+            } else if (scaleBytes != nullptr) {
+                if (LinearBFloat16NVFP4E8M0_AVX512F_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scaleBytes, ks, ms)) {
+                    return;
+                }
             }
         }
         if (cpuInstructInfo.hasAVX2) {
-            if (LinearBFloat16NVFP4_AVX2_Kernel(inputData, weightData, biasData, outputData,
-                n, m, k, st, end, blockK, blockM, scales, (k - 1) / blockK + 1, ms)) {
-                return;
-            }
-        }
-
-        for (int i = 0; i < n; i++) {
-            for (int j = st; j < end; j++) {
-                float now = biasData ? biasData[j] : 0.0f;
-                int currentBlockK = j / blockK;
-#ifdef __AVX2__
-                __m256 scaledSum = _mm256_setzero_ps();
-#endif
-                for (int midx = 0; midx < ms; midx++) {
-                    float curScale = scales[currentBlockK * ms + midx];
-                    int l = midx * blockM;
-                    int blockEnd = std::min(m, (midx + 1) * blockM);
-#ifdef __AVX2__
-                    __m256 vsum = _mm256_setzero_ps();
-                    for (; l + 7 < blockEnd; l += 8) {
-                        __m128i bf16_vec_128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(inputData + i * m + l));
-                        __m256i bf16_extended_to_32 = _mm256_cvtepu16_epi32(bf16_vec_128);
-                        __m256 vi = _mm256_castsi256_ps(_mm256_slli_epi32(bf16_extended_to_32, 16));
-                        __m256 vw = _mm256_nvfp4_to_fp32_ps(weightData + j * packedM + (l >> 1));
-                        vsum = _mm256_fmadd_ps(vi, vw, vsum);
-                    }
-                    scaledSum = _mm256_fmadd_ps(vsum, _mm256_set1_ps(curScale), scaledSum);
-#endif
-                    for (; l < blockEnd; l++) {
-                        uint8_t packed = weightData[j * packedM + (l >> 1)];
-                        uint8_t fp4 = (l & 1) ? (packed >> 4) : (packed & 0xF);
-                        now += curScale * bf16tofp32.dict[inputData[i * m + l]] * NVFP4E2M1ToFloat(fp4);
-                    }
+            if (scales != nullptr) {
+                if (LinearBFloat16NVFP4_AVX2_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scales, ks, ms)) {
+                    return;
                 }
-#ifdef __AVX2__
-                now += Floatsum(scaledSum);
-#endif
-                outputData[i * k + j] = now;
+            } else if (scaleBytes != nullptr) {
+                if (LinearBFloat16NVFP4E8M0_AVX2_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scaleBytes, ks, ms)) {
+                    return;
+                }
             }
         }
+        AssertInFastLLM(scales != nullptr || scaleBytes != nullptr,
+                        "NVFP4 scale data is missing.");
+
+        LinearNVFP4_Base_Run<true>(inputData, weightData, biasData, outputData,
+                                   n, m, k, st, end, blockK, blockM, scales, scaleBytes, ms, packedM);
     }
 
     void MultiThreadLinearFloat32NVFP4Op::Run() {
         int ms = (m - 1) / blockM + 1;
-        int packedM = m / 2;
+        int ks = (k - 1) / blockK + 1;
+        int packedM = (m + 1) / 2;
 
         if (cpuInstructInfo.hasAVX512BF16) {
-            if (LinearFloat32NVFP4_AVX512BF16_Kernel(inputData, weightData, biasData, outputData,
-                n, m, k, st, end, blockK, blockM, scales, (k - 1) / blockK + 1, ms)) {
-                return;
+            if (scales != nullptr) {
+                if (LinearFloat32NVFP4_AVX512BF16_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scales, ks, ms)) {
+                    return;
+                }
+            } else if (scaleBytes != nullptr) {
+                if (LinearFloat32NVFP4E8M0_AVX512BF16_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scaleBytes, ks, ms)) {
+                    return;
+                }
             }
         }
         if (cpuInstructInfo.hasAVX512F) {
-            if (LinearFloat32NVFP4_AVX512F_Kernel(inputData, weightData, biasData, outputData,
-                n, m, k, st, end, blockK, blockM, scales, (k - 1) / blockK + 1, ms)) {
-                return;
+            if (scales != nullptr) {
+                if (LinearFloat32NVFP4_AVX512F_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scales, ks, ms)) {
+                    return;
+                }
+            } else if (scaleBytes != nullptr) {
+                if (LinearFloat32NVFP4E8M0_AVX512F_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scaleBytes, ks, ms)) {
+                    return;
+                }
             }
         }
         if (cpuInstructInfo.hasAVX2) {
-            if (LinearFloat32NVFP4_AVX2_Kernel(inputData, weightData, biasData, outputData,
-                n, m, k, st, end, blockK, blockM, scales, (k - 1) / blockK + 1, ms)) {
-                return;
-            }
-        }
-
-        for (int i = 0; i < n; i++) {
-            for (int j = st; j < end; j++) {
-                float now = biasData ? biasData[j] : 0.0f;
-                int currentBlockK = j / blockK;
-#ifdef __AVX2__
-                __m256 scaledSum = _mm256_setzero_ps();
-#endif
-                for (int midx = 0; midx < ms; midx++) {
-                    float curScale = scales[currentBlockK * ms + midx];
-                    int l = midx * blockM;
-                    int blockEnd = std::min(m, (midx + 1) * blockM);
-#ifdef __AVX2__
-                    __m256 vsum = _mm256_setzero_ps();
-                    for (; l + 7 < blockEnd; l += 8) {
-                        __m256 vi = _mm256_loadu_ps(inputData + i * m + l);
-                        __m256 vw = _mm256_nvfp4_to_fp32_ps(weightData + j * packedM + (l >> 1));
-                        vsum = _mm256_fmadd_ps(vi, vw, vsum);
-                    }
-                    scaledSum = _mm256_fmadd_ps(vsum, _mm256_set1_ps(curScale), scaledSum);
-#endif
-                    for (; l < blockEnd; l++) {
-                        uint8_t packed = weightData[j * packedM + (l >> 1)];
-                        uint8_t fp4 = (l & 1) ? (packed >> 4) : (packed & 0xF);
-                        now += curScale * inputData[i * m + l] * NVFP4E2M1ToFloat(fp4);
-                    }
+            if (scales != nullptr) {
+                if (LinearFloat32NVFP4_AVX2_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scales, ks, ms)) {
+                    return;
                 }
-#ifdef __AVX2__
-                now += Floatsum(scaledSum);
-#endif
-                outputData[i * k + j] = now;
+            } else if (scaleBytes != nullptr) {
+                if (LinearFloat32NVFP4E8M0_AVX2_Kernel(inputData, weightData, biasData, outputData,
+                    n, m, k, st, end, blockK, blockM, scaleBytes, ks, ms)) {
+                    return;
+                }
             }
         }
+        AssertInFastLLM(scales != nullptr || scaleBytes != nullptr,
+                        "NVFP4 scale data is missing.");
+
+        LinearNVFP4_Base_Run<false>(inputData, weightData, biasData, outputData,
+                                    n, m, k, st, end, blockK, blockM, scales, scaleBytes, ms, packedM);
     }
 
     void MultiThreadLinearInt8Int8Op::Run() {
@@ -1656,6 +1783,34 @@ namespace fastllm {
     void RunLinearBFloat16NVFP4(uint16_t *inputData, Data &weight, float *outputData, float *biasData,
                                 int n, int m, int k,
                                 AliveThreadPool *pool, int startTid, int threadNum) {
+        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
+        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
+        int ms = (m - 1) / weight.blockM + 1;
+        int packedM = (m + 1) / 2;
+        if (n > 31) {
+            int per = k / threadNum;
+            int cur = 0;
+            std::vector<fastllm::MultiThreadLinearBFloat16NVFP4PrefillOp*> ops;
+            for (int i = 0; i < threadNum; i++) {
+                int end = cur + per + (cur + per * (threadNum - i) < k);
+                if (i == threadNum - 1) {
+                    end = k;
+                }
+                ops.push_back(new MultiThreadLinearBFloat16NVFP4PrefillOp(
+                    inputData, weight.cpuData, biasData, outputData, n, m, k,
+                    weight.blockK, weight.blockM, scaleFloats, scaleBytes, ms, packedM, cur, end));
+                cur = end;
+            }
+            for (int i = 0; i < threadNum; i++) {
+                pool->PushOp(startTid + i, ops[i]);
+            }
+            for (int i = 0; i < threadNum; i++) {
+                pool->Wait(startTid + i);
+                delete ops[i];
+            }
+            return;
+        }
+
         int per = k / threadNum;
         int cur = 0;
         std::vector<fastllm::MultiThreadLinearBFloat16NVFP4Op*> ops;
@@ -1665,7 +1820,7 @@ namespace fastllm {
                 end = k;
             }
             ops.push_back(new MultiThreadLinearBFloat16NVFP4Op(inputData, weight.cpuData, biasData, outputData,
-                                                n, m, k, cur, end, weight.scales.data(), weight.blockK, weight.blockM));
+                                                n, m, k, cur, end, scaleFloats, scaleBytes, weight.blockK, weight.blockM));
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {
@@ -1865,13 +2020,17 @@ namespace fastllm {
     void RunLinearFloat32NVFP4(float *inputData, Data &weight, float *outputData, float *biasData,
                     int n, int m, int k,
                     AliveThreadPool *pool, int startTid, int threadNum) {
-        if (cpuInstructInfo.hasAVX512BF16) {
+        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
+        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
+        if (cpuInstructInfo.hasAVX512BF16 || n > 4) {
             std::vector <uint16_t> &bf16Input = fastllmBf16Manager.bf16Input;
             if (bf16Input.size() < n * m) {
                 bf16Input.resize(n * m);
             }
 
-            if (!Float32ToBFloat16_AVX512BF16_RNE(inputData, bf16Input.data(), n * m)) {
+            bool convertedByAVX512BF16 = cpuInstructInfo.hasAVX512BF16 &&
+                                          Float32ToBFloat16_AVX512BF16_RNE(inputData, bf16Input.data(), n * m);
+            if (!convertedByAVX512BF16) {
                 if (n > 4) {
                     int per = n * m / threadNum;
                     int cur = 0;
@@ -1896,22 +2055,8 @@ namespace fastllm {
                 }
             }
 
-            int per = k / threadNum;
-            int cur = 0;
-            std::vector<fastllm::MultiThreadLinearBFloat16NVFP4Op*> ops;
-            for (int i = 0; i < threadNum; i++) {
-                int end = cur + per + (cur + per * (threadNum - i) < k);
-                ops.push_back(new MultiThreadLinearBFloat16NVFP4Op(bf16Input.data(), weight.cpuData, biasData, outputData,
-                                                        n, m, k, cur, end, weight.scales.data(), weight.blockK, weight.blockM));
-                cur = end;
-            }
-            for (int i = 0; i < threadNum; i++) {
-                pool->PushOp(startTid + i, ops[i]);
-            }
-            for (int i = 0; i < threadNum; i++) {
-                pool->Wait(startTid + i);
-                delete ops[i];
-            }
+            RunLinearBFloat16NVFP4(bf16Input.data(), weight, outputData, biasData,
+                                   n, m, k, pool, startTid, threadNum);
             return;
         }
 
@@ -1921,7 +2066,7 @@ namespace fastllm {
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32NVFP4Op(inputData, weight.cpuData, biasData, outputData,
-                                                    n, m, k, cur, end, weight.scales.data(), weight.blockK, weight.blockM));
+                                                    n, m, k, cur, end, scaleFloats, scaleBytes, weight.blockK, weight.blockM));
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {
@@ -1936,6 +2081,8 @@ namespace fastllm {
     void LaunchLinearFloat32NVFP4(float *inputData, Data &weight, float *outputData, float *biasData,
         int n, int m, int k,
         std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
+        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -1944,7 +2091,7 @@ namespace fastllm {
                 end = k;
             }
             ops[startTid + i] = new MultiThreadLinearFloat32NVFP4Op(inputData, weight.cpuData, biasData, outputData,
-                                    n, m, k, cur, end, weight.scales.data(), weight.blockK, weight.blockM);
+                                    n, m, k, cur, end, scaleFloats, scaleBytes, weight.blockK, weight.blockM);
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {
@@ -1955,6 +2102,8 @@ namespace fastllm {
     void LaunchLinearBFloat16NVFP4(uint16_t *inputData, Data &weight, float *outputData, float *biasData,
         int n, int m, int k,
         std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
+        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -1963,7 +2112,7 @@ namespace fastllm {
                 end = k;
             }
             ops[startTid + i] = new MultiThreadLinearBFloat16NVFP4Op(inputData, weight.cpuData, biasData, outputData,
-                                    n, m, k, cur, end, weight.scales.data(), weight.blockK, weight.blockM);
+                                    n, m, k, cur, end, scaleFloats, scaleBytes, weight.blockK, weight.blockM);
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {
@@ -2154,6 +2303,8 @@ namespace fastllm {
     void RunLinearFloat16NVFP4(uint16_t *inputData, Data &weight, uint16_t *outputData, float *biasData,
         int n, int m, int k,
         AliveThreadPool *pool, int startTid, int threadNum) {
+        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
+        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
         std::vector <float> floatOutput;
         floatOutput.resize(n * k);
 
@@ -2167,7 +2318,7 @@ namespace fastllm {
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16NVFP4Op(bf16Input.data(), weight.cpuData, biasData, floatOutput.data(),
-                                                    n, m, k, cur, end, weight.scales.data(), weight.blockK, weight.blockM));
+                                                    n, m, k, cur, end, scaleFloats, scaleBytes, weight.blockK, weight.blockM));
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {

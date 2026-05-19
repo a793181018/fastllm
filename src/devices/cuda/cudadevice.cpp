@@ -9,10 +9,33 @@
 
 #include "utils.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace fastllm {
     static uint64_t GetConvertedBufferBytes(const Data &data) {
         uint64_t elementCount = data.expansionSize > 0 ? data.expansionSize : data.Count(0);
         return (elementCount * data.unitSize - 1) / data.unitSizeDiv + 1;
+    }
+
+    static bool CudaEnvFlagEnabled(const char *name) {
+        const char *v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0 &&
+               strcmp(v, "false") != 0 && strcmp(v, "FALSE") != 0 &&
+               strcmp(v, "off") != 0 && strcmp(v, "OFF") != 0;
+    }
+
+    static int CudaEnvInt(const char *name, int fallback) {
+        const char *v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') {
+            return fallback;
+        }
+        char *end = nullptr;
+        long value = std::strtol(v, &end, 10);
+        if (end == v || value <= 0 || value > 4096) {
+            return fallback;
+        }
+        return (int)value;
     }
 
     static void InvalidateCpuMirror(Data &data) {
@@ -53,6 +76,15 @@ namespace fastllm {
         this->ops["Conv2D"] = (BaseOperator*)(new CudaConv2DOp());
         this->ops["Split"] = (BaseOperator*)(new CudaSplitOp());
         this->ops["Repeat"] = (BaseOperator*)(new CudaRepeatOp());
+        this->ops["Copy"] = (BaseOperator*)(new CudaCopyOp());
+        this->ops["DeepSeekV4HcPre"] = (BaseOperator*)(new CudaDeepSeekV4HcPreOp());
+        this->ops["DeepSeekV4HcPost"] = (BaseOperator*)(new CudaDeepSeekV4HcPostOp());
+        this->ops["ScaleQRatory"] = (BaseOperator*)(new CudaScaleQRatoryOp());
+        this->ops["DeepSeekV4RotaryQuant"] = (BaseOperator*)(new CudaDeepSeekV4RotaryQuantOp());
+        this->ops["DeepSeekV4WoA"] = (BaseOperator*)(new CudaDeepSeekV4WoAOp());
+        this->ops["DeepSeekV4BuildCompressedKVFromRaw"] = (BaseOperator*)(new CudaDeepSeekV4BuildCompressedKVFromRawOp());
+        this->ops["DeepSeekV4StoreWindowKVCache"] = (BaseOperator*)(new CudaDeepSeekV4StoreWindowKVCacheOp());
+        this->ops["DeepSeekV4UpdateWindowKVCache"] = (BaseOperator*)(new CudaDeepSeekV4UpdateWindowKVCacheOp());
         this->ops["Cat"] = (BaseOperator*)(new CudaCatOp());
         this->ops["Pad"] = (BaseOperator*)(new CudaPadOp());
         this->ops["CatDirect"] = (BaseOperator*)(new CudaCatDirectOp());
@@ -87,6 +119,7 @@ namespace fastllm {
         this->ops["LlamaRotatePosition2D"] = (BaseOperator*)(new CudaLlamaRotatePosition2DOp());
         this->ops["LlamaRotatePosition2DPart"] = (BaseOperator*)(new CudaLlamaRotatePosition2DPartOp());
         this->ops["RopeEncoding"] = (BaseOperator*)(new CudaRopeEncodingOp());
+        this->ops["Llama3RopeEncoding"] = (BaseOperator*)(new CudaLlama3RopeEncodingOp());
         this->ops["Qwen35InterleavedRope"] = (BaseOperator*)(new CudaQwen35InterleavedRopeOp());
         this->ops["QKVRMSNormRope"] = (BaseOperator*)(new CudaQKVRMSNormRopeOp());
         this->ops["QKVRMSNormRopeSplitAppendPagedCache"] = (BaseOperator*)(new CudaQKVRMSNormRopeSplitAppendPagedCacheOp());
@@ -431,7 +464,7 @@ namespace fastllm {
                         input.dataType == DataType::BFLOAT16,
                         "RMSNorm error: datatype should be float32 or float16 or bfloat16.");
 
-        output.Allocate();
+        output.Allocate(false);
 
         float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-5;
         FastllmCudaRMSNorm(input, weight, output, eps);
@@ -627,8 +660,12 @@ namespace fastllm {
                 FastllmCudaHalfMatMulFloatFP8E4M3(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128) {
                 FastllmCudaHalfMatMulFloatFP8E4M3Block128(input, weight, bias, output, n, m, k);
+            } else if (weight.dataType == DataType::NVFP4) {
+                FastllmCudaHalfMatMulFloatNVFP4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16) {
                 FastllmCudaHalfMatMulFloatNVFP4Block16(input, weight, bias, output, n, m, k);
+            } else if (weight.dataType == DataType::NVFP4_BLOCK_16_E8M0) {
+                FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
                 FastllmCudaHalfMatMulGGUF(input, weight, bias, output, n, m, k);
             } else {
@@ -655,8 +692,12 @@ namespace fastllm {
                 FastllmCudaMatMulFloatGGUF(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128) {
                 FastllmCudaMatMulFloatFP8E4M3Block128(input, weight, bias, output, n, m, k);
+            } else if (weight.dataType == DataType::NVFP4) {
+                FastllmCudaMatMulFloatNVFP4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16) {
                 FastllmCudaMatMulFloatNVFP4Block16(input, weight, bias, output, n, m, k);
+            } else if (weight.dataType == DataType::NVFP4_BLOCK_16_E8M0) {
+                FastllmCudaMatMulFloatNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
             } else {
                 ErrorInFastLLM("Linear error: unsupport weight's dataType." + dataTypeInfo);
             }
@@ -671,8 +712,12 @@ namespace fastllm {
                 FastllmCudaBFloat16MatMulFP8E4M3(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128) {
                 FastllmCudaBFloat16MatMulFP8E4M3Block128(input, weight, bias, output, n, m, k);
+            } else if (weight.dataType == DataType::NVFP4) {
+                FastllmCudaBFloat16MatMulNVFP4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16) {
                 FastllmCudaBFloat16MatMulNVFP4Block16(input, weight, bias, output, n, m, k);
+            } else if (weight.dataType == DataType::NVFP4_BLOCK_16_E8M0) {
+                FastllmCudaBFloat16MatMulNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
                 FastllmCudaBFloat16MatMulGGUF(input, weight, bias, output, n, m, k);
             } else {
@@ -893,6 +938,361 @@ namespace fastllm {
         int inner = input.strides[axis];
         int unitSize = input.unitSize;
         FastllmCudaRepeat(input.cudaData, output.cudaData, outer, repeatTimes, inputStride * unitSize, outputStride * unitSize, channels * inner * unitSize, channels * inner * unitSize);
+    }
+
+    void CudaCopyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &output = *(datas.find("output")->second);
+        if (&input == &output) {
+            return;
+        }
+        output.Allocate();
+        if (!FastllmCudaCopy(input, output)) {
+            ErrorInFastLLM("Copy CUDA error: kernel rejected input.\n");
+        }
+    }
+
+    bool CudaDeepSeekV4HcPreOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &hcFn = *(datas.find("hcFn")->second);
+        Data &hcScale = *(datas.find("hcScale")->second);
+        Data &hcBase = *(datas.find("hcBase")->second);
+        int hcMult = intParams.find("hcMult") != intParams.end() ? intParams.find("hcMult")->second : 1;
+        int sinkhornIters = intParams.find("sinkhornIters") != intParams.end() ? intParams.find("sinkhornIters")->second : 1;
+        if (input.dims.size() != 4 || hcMult <= 0 || sinkhornIters <= 0 ||
+            input.dims[2] != hcMult ||
+            hcScale.dataType != DataType::FLOAT32 || hcBase.dataType != DataType::FLOAT32) {
+            return false;
+        }
+        if (input.dataType != DataType::FLOAT32 && input.dataType != DataType::FLOAT16 &&
+            input.dataType != DataType::BFLOAT16) {
+            return false;
+        }
+        if (hcFn.dataType != DataType::FLOAT32 && hcFn.dataType != DataType::FLOAT16 &&
+            hcFn.dataType != DataType::BFLOAT16) {
+            return false;
+        }
+        int dim = input.dims[3];
+        int flatDim = hcMult * dim;
+        int mixHc = (2 + hcMult) * hcMult;
+        return hcFn.Count(0) == (uint64_t)mixHc * flatDim &&
+               hcScale.Count(0) >= 3 && hcBase.Count(0) >= (uint64_t)mixHc;
+    }
+
+    void CudaDeepSeekV4HcPreOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &hcFn = *(datas.find("hcFn")->second);
+        Data &hcScale = *(datas.find("hcScale")->second);
+        Data &hcBase = *(datas.find("hcBase")->second);
+        Data &output = *(datas.find("output")->second);
+        Data &post = *(datas.find("post")->second);
+        Data &comb = *(datas.find("comb")->second);
+        int hcMult = intParams.find("hcMult") != intParams.end() ? intParams.find("hcMult")->second : 1;
+        int sinkhornIters = intParams.find("sinkhornIters") != intParams.end() ? intParams.find("sinkhornIters")->second : 1;
+        float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-6f;
+        float normEps = floatParams.find("normEps") != floatParams.end() ? floatParams.find("normEps")->second : 1e-6f;
+        if (!FastllmCudaDeepSeekV4HcPre(input, hcFn, hcScale, hcBase, hcMult, sinkhornIters,
+                                        eps, normEps, output, post, comb)) {
+            ErrorInFastLLM("DeepSeekV4HcPre CUDA error: kernel rejected input.\n");
+        }
+    }
+
+    bool CudaDeepSeekV4HcPostOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &residual = *(datas.find("residual")->second);
+        Data &post = *(datas.find("post")->second);
+        Data &comb = *(datas.find("comb")->second);
+        if (residual.dims.size() != 4 || post.dataType != DataType::FLOAT32 ||
+            comb.dataType != DataType::FLOAT32) {
+            return false;
+        }
+        if ((input.dataType != DataType::FLOAT32 && input.dataType != DataType::FLOAT16 &&
+             input.dataType != DataType::BFLOAT16) ||
+            (residual.dataType != DataType::FLOAT32 && residual.dataType != DataType::FLOAT16 &&
+             residual.dataType != DataType::BFLOAT16)) {
+            return false;
+        }
+        int bsz = residual.dims[0], seqlen = residual.dims[1], hcMult = residual.dims[2], dim = residual.dims[3];
+        return bsz > 0 && seqlen > 0 && hcMult > 0 && dim > 0 &&
+               input.Count(0) == (uint64_t)bsz * seqlen * dim &&
+               post.Count(0) == (uint64_t)bsz * seqlen * hcMult &&
+               comb.Count(0) == (uint64_t)bsz * seqlen * hcMult * hcMult;
+    }
+
+    void CudaDeepSeekV4HcPostOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &residual = *(datas.find("residual")->second);
+        Data &post = *(datas.find("post")->second);
+        Data &comb = *(datas.find("comb")->second);
+        Data &output = *(datas.find("output")->second);
+        int bsz = residual.dims[0], seqlen = residual.dims[1], hcMult = residual.dims[2], dim = residual.dims[3];
+        if (!FastllmCudaDeepSeekV4HcPostCudaMix(input, residual, post, comb, bsz, seqlen, hcMult, dim, output)) {
+            ErrorInFastLLM("DeepSeekV4HcPost CUDA error: kernel rejected input.\n");
+        }
+    }
+
+    bool CudaScaleQRatoryOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &q = *(datas.find("q")->second);
+        int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
+        return q.dataDevice == DataDevice::CUDA &&
+               q.dims.size() == 4 &&
+               ropeDim > 0 && ropeDim <= q.dims[3] && ropeDim % 2 == 0 &&
+               q.dataType == DataType::BFLOAT16;
+    }
+
+    void CudaScaleQRatoryOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &q = *(datas.find("q")->second);
+        int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
+        int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
+        int originalSeqLen = intParams.find("originalSeqLen") != intParams.end() ? intParams.find("originalSeqLen")->second : 0;
+        int betaFast = intParams.find("betaFast") != intParams.end() ? intParams.find("betaFast")->second : 32;
+        int betaSlow = intParams.find("betaSlow") != intParams.end() ? intParams.find("betaSlow")->second : 1;
+        float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-6f;
+        float ropeBase = floatParams.find("ropeBase") != floatParams.end() ? floatParams.find("ropeBase")->second : 10000.0f;
+        float ropeFactor = floatParams.find("ropeFactor") != floatParams.end() ? floatParams.find("ropeFactor")->second : 1.0f;
+        if (!FastllmCudaDeepSeekV4ScaleQRotary(q, ropeDim, ropeBase, startPos,
+                                               originalSeqLen, ropeFactor, betaFast, betaSlow, eps)) {
+            ErrorInFastLLM("ScaleQRatory CUDA error: kernel rejected input.\n");
+        }
+    }
+
+    bool CudaDeepSeekV4RotaryQuantOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
+        int quantDim = intParams.find("quantDim") != intParams.end() ? intParams.find("quantDim")->second : 0;
+        int blockSize = intParams.find("blockSize") != intParams.end() ? intParams.find("blockSize")->second : 64;
+        int dim = input.dims.empty() ? 0 : input.dims.back();
+        return input.dataDevice == DataDevice::CUDA &&
+               input.dataType == DataType::BFLOAT16 &&
+               input.dims.size() >= 3 && input.dims.size() <= 4 &&
+               ropeDim > 0 && ropeDim <= dim && ropeDim % 2 == 0 &&
+               quantDim >= 0 && quantDim <= dim &&
+               blockSize > 0;
+    }
+
+    void CudaDeepSeekV4RotaryQuantOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
+        int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
+        int originalSeqLen = intParams.find("originalSeqLen") != intParams.end() ? intParams.find("originalSeqLen")->second : 0;
+        int betaFast = intParams.find("betaFast") != intParams.end() ? intParams.find("betaFast")->second : 32;
+        int betaSlow = intParams.find("betaSlow") != intParams.end() ? intParams.find("betaSlow")->second : 1;
+        int quantDim = intParams.find("quantDim") != intParams.end() ? intParams.find("quantDim")->second : 0;
+        int blockSize = intParams.find("blockSize") != intParams.end() ? intParams.find("blockSize")->second : 64;
+        int posStep = intParams.find("posStep") != intParams.end() ? intParams.find("posStep")->second : 1;
+        float ropeBase = floatParams.find("ropeBase") != floatParams.end() ? floatParams.find("ropeBase")->second : 10000.0f;
+        float ropeFactor = floatParams.find("ropeFactor") != floatParams.end() ? floatParams.find("ropeFactor")->second : 1.0f;
+        if (!FastllmCudaDeepSeekV4RotaryQuant(input, ropeDim, ropeBase, startPos,
+                                              originalSeqLen, ropeFactor, betaFast, betaSlow,
+                                              quantDim, blockSize, posStep)) {
+            ErrorInFastLLM("DeepSeekV4RotaryQuant CUDA error: kernel rejected input.\n");
+        }
+    }
+
+    bool CudaDeepSeekV4WoAOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &weight = *(datas.find("weight")->second);
+        int groups = intParams.find("groups") != intParams.end() ? intParams.find("groups")->second : 1;
+        int oRank = intParams.find("oRank") != intParams.end() ? intParams.find("oRank")->second : 1;
+        if (input.dims.size() != 4 || groups <= 0 || oRank <= 0) {
+            return false;
+        }
+        int heads = input.dims[2], headDim = input.dims[3];
+        if (heads % groups != 0 ||
+            weight.Count(0) != (uint64_t)groups * oRank * (heads / groups) * headDim) {
+            return false;
+        }
+        return input.dataType == DataType::FLOAT32 ||
+               input.dataType == DataType::FLOAT16 ||
+               input.dataType == DataType::BFLOAT16;
+    }
+
+    void CudaDeepSeekV4WoAOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &input = *(datas.find("input")->second);
+        Data &weight = *(datas.find("weight")->second);
+        Data &output = *(datas.find("output")->second);
+        int groups = intParams.find("groups") != intParams.end() ? intParams.find("groups")->second : 1;
+        int oRank = intParams.find("oRank") != intParams.end() ? intParams.find("oRank")->second : 1;
+        if (!FastllmCudaDeepSeekV4WoA(input, weight, groups, oRank, output)) {
+            ErrorInFastLLM("DeepSeekV4WoA CUDA error: kernel rejected input.\n");
+        }
+    }
+
+    bool CudaDeepSeekV4BuildCompressedKVFromRawOp::CanRun(const std::string &opType,
+                                                          const fastllm::DataDict &datas,
+                                                          const fastllm::FloatDict &floatParams,
+                                                          const fastllm::IntDict &intParams) {
+        if (intParams.find("preferCudaOutput") == intParams.end() ||
+            intParams.find("preferCudaOutput")->second == 0) {
+            return false;
+        }
+        Data &kv = *(datas.find("kv")->second);
+        Data &score = *(datas.find("score")->second);
+        Data &ape = *(datas.find("ape")->second);
+        Data &normWeight = *(datas.find("normWeight")->second);
+        int rawLen = intParams.find("rawLen") != intParams.end() ? intParams.find("rawLen")->second : 0;
+        int blockStart = intParams.find("blockStart") != intParams.end() ? intParams.find("blockStart")->second : 0;
+        int blockCount = intParams.find("blockCount") != intParams.end() ? intParams.find("blockCount")->second : 0;
+        int compressRatio = intParams.find("compressRatio") != intParams.end() ? intParams.find("compressRatio")->second : 0;
+        int headDim = intParams.find("headDim") != intParams.end() ? intParams.find("headDim")->second : 0;
+        int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
+        bool overlap = intParams.find("overlap") != intParams.end() && intParams.find("overlap")->second != 0;
+        int wideDim = (overlap ? 2 : 1) * headDim;
+        if (kv.dims.size() != 3 || score.dims != kv.dims || kv.dims[1] < rawLen ||
+            kv.dims[2] != wideDim || rawLen <= 0 || blockStart < 0 || blockCount <= 0 ||
+            compressRatio <= 0 || headDim <= 0 || ropeDim <= 0 || ropeDim > headDim ||
+            ape.dataType != DataType::FLOAT32 || ape.Count(0) < (uint64_t)compressRatio * wideDim ||
+            normWeight.Count(0) < (uint64_t)headDim) {
+            return false;
+        }
+        return kv.dataType == DataType::FLOAT32 ||
+               kv.dataType == DataType::FLOAT16 ||
+               kv.dataType == DataType::BFLOAT16;
+    }
+
+    void CudaDeepSeekV4BuildCompressedKVFromRawOp::Run(const std::string &opType,
+                                                       const fastllm::DataDict &datas,
+                                                       const fastllm::FloatDict &floatParams,
+                                                       const fastllm::IntDict &intParams) {
+        Data &kv = *(datas.find("kv")->second);
+        Data &score = *(datas.find("score")->second);
+        Data &ape = *(datas.find("ape")->second);
+        Data &normWeight = *(datas.find("normWeight")->second);
+        Data &cache = *(datas.find("cache")->second);
+        int rawTokenBase = intParams.find("rawTokenBase") != intParams.end() ? intParams.find("rawTokenBase")->second : 0;
+        int rawLen = intParams.find("rawLen") != intParams.end() ? intParams.find("rawLen")->second : 0;
+        int blockStart = intParams.find("blockStart") != intParams.end() ? intParams.find("blockStart")->second : 0;
+        int blockCount = intParams.find("blockCount") != intParams.end() ? intParams.find("blockCount")->second : 0;
+        int compressRatio = intParams.find("compressRatio") != intParams.end() ? intParams.find("compressRatio")->second : 0;
+        int headDim = intParams.find("headDim") != intParams.end() ? intParams.find("headDim")->second : 0;
+        int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
+        int betaFast = intParams.find("betaFast") != intParams.end() ? intParams.find("betaFast")->second : 32;
+        int betaSlow = intParams.find("betaSlow") != intParams.end() ? intParams.find("betaSlow")->second : 1;
+        int originalSeqLen = intParams.find("originalSeqLen") != intParams.end() ? intParams.find("originalSeqLen")->second : 0;
+        bool overlap = intParams.find("overlap") != intParams.end() && intParams.find("overlap")->second != 0;
+        float ropeBase = floatParams.find("ropeBase") != floatParams.end() ? floatParams.find("ropeBase")->second : 10000.0f;
+        float ropeFactor = floatParams.find("ropeFactor") != floatParams.end() ? floatParams.find("ropeFactor")->second : 1.0f;
+        int bsz = kv.dims[0];
+        int wideDim = (overlap ? 2 : 1) * headDim;
+
+        Data compressed;
+        if (!FastllmCudaDeepSeekV4BuildCompressedKV(kv, score, ape, rawTokenBase, rawLen,
+                                                    blockStart, blockCount, compressRatio,
+                                                    headDim, wideDim, overlap, compressed)) {
+            ErrorInFastLLM("DeepSeekV4BuildCompressedKVFromRaw CUDA error: build kernel rejected input.\n");
+        }
+
+        Data compressedForNorm(DataType::BFLOAT16, {bsz, blockCount, headDim});
+        compressedForNorm.ToDevice(DataDevice::CUDA, false);
+        compressedForNorm.Allocate(false);
+        FastllmFloatToBF16(compressed.cudaData, compressedForNorm.cudaData,
+                           (int)compressed.Count(0));
+
+        Data newRows(DataType::BFLOAT16, {bsz, blockCount, headDim});
+        newRows.ToDevice(DataDevice::CUDA, false);
+        newRows.Allocate(false);
+        if (!FastllmCudaRMSNorm(compressedForNorm, normWeight, newRows, 1e-6f)) {
+            ErrorInFastLLM("DeepSeekV4BuildCompressedKVFromRaw CUDA error: rmsnorm failed.\n");
+        }
+        if (!FastllmCudaDeepSeekV4RotaryQuant(newRows, ropeDim, ropeBase, blockStart * compressRatio,
+                                              originalSeqLen, ropeFactor, betaFast, betaSlow,
+                                              headDim - ropeDim, 64, compressRatio)) {
+            ErrorInFastLLM("DeepSeekV4BuildCompressedKVFromRaw CUDA error: rotary quant failed.\n");
+        }
+
+        int totalBlocks = blockStart + blockCount;
+        if (blockStart <= 0 || cache.dims.size() != 3 || cache.dims[1] <= 0 ||
+            cache.cudaData == nullptr) {
+            cache.CopyFrom(newRows);
+            cache.SetKVCache();
+            cache.ToDevice(DataDevice::CUDA);
+            return;
+        }
+        AssertInFastLLM(cache.dataType == DataType::BFLOAT16 &&
+                        cache.dims[0] == bsz && cache.dims[1] >= blockStart &&
+                        cache.dims[2] == headDim,
+                        "DeepSeekV4BuildCompressedKVFromRaw CUDA error: invalid old cache.\n");
+
+        Data merged(DataType::BFLOAT16, {bsz, totalBlocks, headDim});
+        merged.SetKVCache();
+        merged.ToDevice(DataDevice::CUDA, false);
+        merged.Allocate(false);
+        size_t unit = sizeof(uint16_t);
+        size_t oldPitch = (size_t)cache.dims[1] * headDim * unit;
+        size_t copyOldWidth = (size_t)blockStart * headDim * unit;
+        size_t addPitch = (size_t)blockCount * headDim * unit;
+        size_t mergedPitch = (size_t)totalBlocks * headDim * unit;
+        FastllmCudaMemcpy2DDeviceToDevice(merged.cudaData, mergedPitch,
+                                          cache.cudaData, oldPitch,
+                                          copyOldWidth, bsz);
+        FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)merged.cudaData + (size_t)blockStart * headDim * unit,
+                                          mergedPitch, newRows.cudaData, addPitch,
+                                          addPitch, bsz);
+        cache.CopyFrom(merged);
+        cache.SetKVCache();
+        cache.ToDevice(DataDevice::CUDA);
+    }
+
+    bool CudaDeepSeekV4StoreWindowKVCacheOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &kv = *(datas.find("input")->second);
+        int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
+        int windowSize = intParams.find("windowSize") != intParams.end() ? intParams.find("windowSize")->second : 0;
+        return kv.dims.size() == 3 && kv.dims[1] > 0 && startPos >= 0 && windowSize > 0 &&
+               (kv.dataType == DataType::FLOAT32 || kv.dataType == DataType::FLOAT16 ||
+                kv.dataType == DataType::BFLOAT16);
+    }
+
+    void CudaDeepSeekV4StoreWindowKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &kv = *(datas.find("input")->second);
+        Data &windowKV = *(datas.find("cache")->second);
+        int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
+        int windowSize = intParams.find("windowSize") != intParams.end() ? intParams.find("windowSize")->second : 0;
+        if (!FastllmCudaDeepSeekV4StoreWindowKVCache(kv, startPos, windowSize, windowKV)) {
+            ErrorInFastLLM("DeepSeekV4StoreWindowKVCache CUDA error: kernel rejected input.\n");
+        }
+        windowKV.SetKVCache();
+    }
+
+    bool CudaDeepSeekV4UpdateWindowKVCacheOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
+                                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &kv = *(datas.find("input")->second);
+        Data &windowKV = *(datas.find("cache")->second);
+        int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
+        int windowSize = intParams.find("windowSize") != intParams.end() ? intParams.find("windowSize")->second : 0;
+        if (kv.dims.size() != 3 || kv.dims[1] <= 0 || startPos < 0 || windowSize <= 0 ||
+            (kv.dataType != DataType::FLOAT32 && kv.dataType != DataType::FLOAT16 &&
+             kv.dataType != DataType::BFLOAT16)) {
+            return false;
+        }
+        return windowKV.dataType == DataType::FLOAT32 && windowKV.dims.size() == 3 &&
+               windowKV.dims[0] == kv.dims[0] && windowKV.dims[1] == windowSize &&
+               windowKV.dims[2] == kv.dims[2] &&
+               (windowKV.cpuData != nullptr || windowKV.cudaData != nullptr);
+    }
+
+    void CudaDeepSeekV4UpdateWindowKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &kv = *(datas.find("input")->second);
+        Data &windowKV = *(datas.find("cache")->second);
+        int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
+        int windowSize = intParams.find("windowSize") != intParams.end() ? intParams.find("windowSize")->second : 0;
+        if (!FastllmCudaDeepSeekV4UpdateWindowKVCache(kv, startPos, windowSize, windowKV)) {
+            ErrorInFastLLM("DeepSeekV4UpdateWindowKVCache CUDA error: kernel rejected input.\n");
+        }
+        windowKV.SetKVCache();
     }
 
     void CudaCatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
@@ -1625,6 +2025,21 @@ namespace fastllm {
         FastllmCudaRopeEncoding(data, positionIds, rotaryDim, ropeTheta, ropeScale);
     }
 
+    void CudaLlama3RopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
+                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+        Data &data = *(datas.find("input")->second);
+        Data &positionIds = *(datas.find("positionIds")->second);
+        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
+        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
+        float factor = floatParams.find("factor") != floatParams.end() ? floatParams.find("factor")->second : 1.0f;
+        float originalMaxPosition = floatParams.find("originalMaxPosition") != floatParams.end() ? floatParams.find("originalMaxPosition")->second : 131072.0f;
+        float lowFreqFactor = floatParams.find("lowFreqFactor") != floatParams.end() ? floatParams.find("lowFreqFactor")->second : 1.0f;
+        float highFreqFactor = floatParams.find("highFreqFactor") != floatParams.end() ? floatParams.find("highFreqFactor")->second : 32.0f;
+
+        FastllmCudaLlama3RopeEncoding(data, positionIds, rotaryDim, ropeTheta, factor,
+                                      originalMaxPosition, lowFreqFactor, highFreqFactor);
+    }
+
     void CudaQwen35InterleavedRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
                                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
@@ -1668,6 +2083,11 @@ namespace fastllm {
         Data &pagedVCacheData = *(datas.find("pagedVCacheData")->second);
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
         Data &insertPositions = *(datas.find("insertPositions")->second);
+        Data *lastPageLens = nullptr;
+        auto lastPageLensIt = datas.find("lastPageLens");
+        if (lastPageLensIt != datas.end()) {
+            lastPageLens = lastPageLensIt->second;
+        }
 
         int q_heads = intParams.find("q_heads")->second;
         int k_heads = intParams.find("k_heads")->second;
@@ -1684,11 +2104,33 @@ namespace fastllm {
         // 分配 qOutput 内存
         qOutput.Allocate();
 
+        if (lastPageLens != nullptr) {
+            if (lastPageLens->isFake) {
+                lastPageLens->isFake = false;
+                lastPageLens->cudaData = nullptr;
+                lastPageLens->cpuData = nullptr;
+                lastPageLens->expansionSize = 0;
+                lastPageLens->expansionBytes = 0;
+            }
+            for (auto &it : lastPageLens->multiDeviceDatas) {
+                delete it.second;
+            }
+            lastPageLens->multiDeviceDatas.clear();
+            lastPageLens->multiDeviceData = false;
+            lastPageLens->ClearTensorParallelLayout();
+            lastPageLens->dataType = DataType::INT32;
+            lastPageLens->dataDevice = DataDevice::CUDA;
+            lastPageLens->dataDeviceIds = {FastllmCudaGetDevice()};
+            lastPageLens->Resize({batch});
+            lastPageLens->Allocate(false);
+        }
+
         FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
             qkv, qNormWeight, kNormWeight, positionIds,
             qOutput,
             (uint8_t*)pagedKCacheData.cudaData, (uint8_t*)pagedVCacheData.cudaData,
             (int32_t*)insertIndexs.cudaData, (int32_t*)insertPositions.cudaData,
+            lastPageLens != nullptr ? (int32_t*)lastPageLens->cudaData : nullptr,
             q_heads, k_heads, head_dim, rotateDim, eps, ropeTheta, ropeScale,
             pageLen, pagedKCacheData.dataType, batch, doQKNorm);
     }
@@ -2179,8 +2621,421 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
 //printf("DoCudaMergeMOEFromCPU spend %f s.\n", GetSpan(xxx, std::chrono::system_clock::now()));
     }
 
+    static bool IsCudaMergeMoeFp8InputType(DataType dataType) {
+        return dataType == DataType::FLOAT16 || dataType == DataType::BFLOAT16;
+    }
+
+    static bool IsCudaMergeMoeGGUFInputType(DataType dataType) {
+        return dataType == DataType::FLOAT32 || IsCudaMergeMoeFp8InputType(dataType);
+    }
+
+    static bool IsCudaMergeMoeNVFP4WeightType(DataType dataType) {
+        return dataType == DataType::NVFP4 ||
+               dataType == DataType::NVFP4_BLOCK_16 ||
+               dataType == DataType::NVFP4_BLOCK_16_E8M0;
+    }
+
+    static bool TryCudaMergeMOEBatch1Fp8(
+        Data &input, Data &output, int32_t *indexData, const float *scoreData, bool scoresOnCuda, int topk,
+        Data &w1, Data **weights, float sharedScale, MoeGateType gateType) {
+        if (gateType != MoeGateSwiglu || !IsCudaMergeMoeFp8InputType(input.dataType) || input.dims.size() == 0) {
+            return false;
+        }
+        if (weights[0] != nullptr && sharedScale != 0.0f) {
+            return false;
+        }
+
+        const int hidden = input.dims.back();
+        if (topk > 0) {
+            std::vector<Data*> gateups(topk), downs(topk);
+            int inter = -1;
+            bool canGroupFp8 = true;
+            bool canGroupNVFP4 = true;
+            DataType nvfp4Type = DataType::FLOAT32;
+            for (int j = 0; j < topk; j++) {
+                int idx = indexData[j] + 1;
+                Data *gateup = weights[idx * 2];
+                Data *down = weights[idx * 2 + 1];
+                gateups[j] = gateup;
+                downs[j] = down;
+                if (gateup == nullptr || down == nullptr ||
+                    gateup->dims.size() != 2 || down->dims.size() != 2 ||
+                    gateup->dims[1] != hidden ||
+                    gateup->dims[0] != down->dims[1] * 2 ||
+                    down->dims[0] != hidden) {
+                    canGroupFp8 = false;
+                    canGroupNVFP4 = false;
+                    break;
+                }
+                bool isFp8 = gateup->dataType == DataType::FP8_E4M3 && down->dataType == DataType::FP8_E4M3;
+                bool isNVFP4 = IsCudaMergeMoeNVFP4WeightType(gateup->dataType) && gateup->dataType == down->dataType;
+                if (!isFp8 || gateup->blockM <= 0 || gateup->blockK <= 0 ||
+                    down->blockM <= 0 || down->blockK <= 0) {
+                    canGroupFp8 = false;
+                }
+                if (!isNVFP4) {
+                    canGroupNVFP4 = false;
+                } else if (nvfp4Type == DataType::FLOAT32) {
+                    nvfp4Type = gateup->dataType;
+                } else if (nvfp4Type != gateup->dataType) {
+                    canGroupNVFP4 = false;
+                }
+                if (!canGroupFp8 && !canGroupNVFP4) {
+                    break;
+                }
+                if (inter < 0) {
+                    inter = down->dims[1];
+                } else if (inter != down->dims[1]) {
+                    canGroupFp8 = false;
+                    canGroupNVFP4 = false;
+                    break;
+                }
+            }
+            if (canGroupFp8 && inter > 0) {
+                bool groupOk = input.dataType == DataType::FLOAT16 ?
+                    FastllmCudaHalfMergeMOEFP8E4M3Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter) :
+                    FastllmCudaBFloat16MergeMOEFP8E4M3Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter);
+                if (groupOk) {
+                    return true;
+                }
+            }
+            if (canGroupNVFP4 && inter > 0) {
+                bool groupOk = input.dataType == DataType::FLOAT16 ?
+                    FastllmCudaHalfMergeMOENVFP4Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter) :
+                    FastllmCudaBFloat16MergeMOENVFP4Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter);
+                if (groupOk) {
+                    return true;
+                }
+            }
+        }
+
+        if (scoresOnCuda) {
+            return false;
+        }
+
+        bool wroteOutput = false;
+        for (int j = 0; j < topk; j++) {
+            int idx = indexData[j] + 1;
+            Data *gateup = weights[idx * 2];
+            Data *down = weights[idx * 2 + 1];
+            if (gateup == nullptr || down == nullptr) {
+                continue;
+            }
+            bool isFp8E4M3 = gateup->dataType == DataType::FP8_E4M3 && down->dataType == DataType::FP8_E4M3;
+            bool isFp8Block128 = gateup->dataType == DataType::FP8_E4M3_BLOCK_128 && down->dataType == DataType::FP8_E4M3_BLOCK_128;
+            if ((!isFp8E4M3 && !isFp8Block128) ||
+                gateup->dims.size() != 2 || down->dims.size() != 2 ||
+                gateup->dims[1] != hidden ||
+                gateup->dims[0] != down->dims[1] * 2 ||
+                down->dims[0] != hidden) {
+                return false;
+            }
+            if (isFp8E4M3 && (gateup->blockM <= 0 || gateup->blockK <= 0 || down->blockM <= 0 || down->blockK <= 0)) {
+                return false;
+            }
+
+            int inter = down->dims[1];
+            w1.dataType = input.dataType;
+            w1.Resize({1, inter});
+            bool swigluOk = false;
+            if (input.dataType == DataType::FLOAT16) {
+                swigluOk = isFp8Block128 ?
+                    FastllmCudaHalfMatMulFloatFP8E4M3Block128Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter) :
+                    FastllmCudaHalfMatMulFloatFP8E4M3Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter);
+            } else {
+                swigluOk = isFp8Block128 ?
+                    FastllmCudaBFloat16MatMulFP8E4M3Block128Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter) :
+                    FastllmCudaBFloat16MatMulFP8E4M3Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter);
+            }
+            if (!swigluOk) {
+                return false;
+            }
+
+            output.dataType = input.dataType;
+            output.Resize({1, hidden});
+            bool downOk = false;
+            if (input.dataType == DataType::FLOAT16) {
+                downOk = isFp8Block128 ?
+                    FastllmCudaHalfMatMulFloatFP8E4M3Block128AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden) :
+                    FastllmCudaHalfMatMulFloatFP8E4M3AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden);
+            } else {
+                downOk = isFp8Block128 ?
+                    FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden) :
+                    FastllmCudaBFloat16MatMulFP8E4M3AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden);
+            }
+            if (!downOk) {
+                return false;
+            }
+            wroteOutput = true;
+        }
+
+        return wroteOutput;
+    }
+
+    static bool TryCudaMergeMOEBatch1GGUF(
+        Data &input, Data &output, int32_t *indexData, const float *scoreData, bool scoresOnCuda, int topk,
+        Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
+        if (gateType != MoeGateSwiglu) {
+            return false;
+        }
+        if (!IsCudaMergeMoeGGUFInputType(input.dataType) || input.dataDevice != DataDevice::CUDA ||
+            input.dims.size() == 0) {
+            return false;
+        }
+        if (indexData == nullptr || scoreData == nullptr || topk <= 0) {
+            return false;
+        }
+        if (weights == nullptr || weightsBatch < 4) {
+            return false;
+        }
+        if (weights[0] != nullptr && sharedScale != 0.0f) {
+            return false;
+        }
+
+        const int hidden = input.dims.back();
+        std::vector<Data*> gateups(topk), downs(topk);
+        int inter = -1;
+        for (int j = 0; j < topk; j++) {
+            int expert = indexData[j];
+            int idx = expert + 1;
+            if (idx < 0 || idx * 2 + 1 >= weightsBatch) {
+                return false;
+            }
+            Data *gateup = weights[idx * 2];
+            Data *down = weights[idx * 2 + 1];
+            gateups[j] = gateup;
+            downs[j] = down;
+            if (gateup == nullptr || down == nullptr) {
+                return false;
+            }
+            if (gateup->dataType != DataType::DATA_GGUF_FORMAT ||
+                down->dataType != DataType::DATA_GGUF_FORMAT) {
+                return false;
+            }
+            if (gateup->dims.size() != 2 || down->dims.size() != 2 ||
+                gateup->dims[1] != hidden || gateup->dims[0] != down->dims[1] * 2 || down->dims[0] != hidden) {
+                return false;
+            }
+            if (gateup->ggmlType < 0 || down->ggmlType < 0) {
+                return false;
+            }
+            if (gateup->cudaData == nullptr || down->cudaData == nullptr) {
+                return false;
+            }
+            if (inter < 0) {
+                inter = down->dims[1];
+            } else if (inter != down->dims[1]) {
+                return false;
+            }
+        }
+        if (inter <= 0) {
+            return false;
+        }
+
+        if (input.dataType == DataType::FLOAT32) {
+            return FastllmCudaFloatMergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
+                                                      scoreData, scoresOnCuda, topk, hidden, inter);
+        } else if (input.dataType == DataType::FLOAT16) {
+            return FastllmCudaHalfMergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
+                                                     scoreData, scoresOnCuda, topk, hidden, inter);
+        }
+        return FastllmCudaBFloat16MergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
+                                                     scoreData, scoresOnCuda, topk, hidden, inter);
+    }
+
+    static bool TryCudaMergeMOEBatch1Fp8Indexed(
+        Data &input, Data &output, Data &index, Data &score, int topk,
+        Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
+        if (gateType != MoeGateSwiglu || !IsCudaMergeMoeFp8InputType(input.dataType) || input.dims.size() == 0 ||
+            index.dataDevice != DataDevice::CUDA || index.dataType != DataType::INT32 ||
+            score.dataDevice != DataDevice::CUDA || score.dataType != DataType::FLOAT32 ||
+            weightsBatch < 4) {
+            return false;
+        }
+        if (weights[0] != nullptr && sharedScale != 0.0f) {
+            return false;
+        }
+
+        const int hidden = input.dims.back();
+        Data *gateup = weights[2];
+        Data *down = weights[3];
+        bool isFp8 = gateup != nullptr && down != nullptr &&
+                     gateup->dataType == DataType::FP8_E4M3 && down->dataType == DataType::FP8_E4M3;
+        bool isNVFP4 = gateup != nullptr && down != nullptr &&
+                       IsCudaMergeMoeNVFP4WeightType(gateup->dataType) && gateup->dataType == down->dataType;
+        if (gateup == nullptr || down == nullptr ||
+            (!isFp8 && !isNVFP4) ||
+            gateup->dims.size() != 2 || down->dims.size() != 2 ||
+            gateup->dims[1] != hidden || gateup->dims[0] != down->dims[1] * 2 ||
+            down->dims[0] != hidden) {
+            return false;
+        }
+
+        int inter = down->dims[1];
+        if (isFp8) {
+            return input.dataType == DataType::FLOAT16 ?
+                FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(input, w1, output, weights, weightsBatch,
+                                                            (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                            topk, hidden, inter) :
+                FastllmCudaBFloat16MergeMOEFP8E4M3Batch1Indexed(input, w1, output, weights, weightsBatch,
+                                                                (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                                topk, hidden, inter);
+        }
+        bool ok = input.dataType == DataType::FLOAT16 ?
+            FastllmCudaHalfMergeMOENVFP4Batch1Indexed(input, w1, output, weights, weightsBatch,
+                                                      (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                      topk, hidden, inter) :
+            FastllmCudaBFloat16MergeMOENVFP4Batch1Indexed(input, w1, output, weights, weightsBatch,
+                                                          (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                          topk, hidden, inter);
+        return ok;
+    }
+
+    static bool TryCudaMergeMOESmallBatchFp8Indexed(
+        Data &input, Data &output, Data &index, Data &score, int batch, int topk,
+        Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
+        if (batch <= 1 || batch > 64 ||
+            gateType != MoeGateSwiglu || !IsCudaMergeMoeFp8InputType(input.dataType) || input.dims.size() == 0 ||
+            index.dataDevice != DataDevice::CUDA || index.dataType != DataType::INT32 ||
+            score.dataDevice != DataDevice::CUDA || score.dataType != DataType::FLOAT32 ||
+            weightsBatch < 4) {
+            return false;
+        }
+        if (weights[0] != nullptr && sharedScale != 0.0f) {
+            return false;
+        }
+
+        const int hidden = input.dims.back();
+        Data *gateup = weights[2];
+        Data *down = weights[3];
+        bool isFp8 = gateup != nullptr && down != nullptr &&
+                     gateup->dataType == DataType::FP8_E4M3 && down->dataType == DataType::FP8_E4M3;
+        bool isNVFP4 = gateup != nullptr && down != nullptr &&
+                       IsCudaMergeMoeNVFP4WeightType(gateup->dataType) && gateup->dataType == down->dataType;
+        if (gateup == nullptr || down == nullptr ||
+            (!isFp8 && !isNVFP4) ||
+            gateup->dims.size() != 2 || down->dims.size() != 2 ||
+            gateup->dims[1] != hidden || gateup->dims[0] != down->dims[1] * 2 ||
+            down->dims[0] != hidden) {
+            return false;
+        }
+
+        int inter = down->dims[1];
+        if (isFp8) {
+            return input.dataType == DataType::FLOAT16 ?
+                FastllmCudaHalfMergeMOEFP8E4M3SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+                                                                (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                                batch, topk, hidden, inter) :
+                FastllmCudaBFloat16MergeMOEFP8E4M3SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+                                                                    (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                                    batch, topk, hidden, inter);
+        }
+        bool ok = input.dataType == DataType::FLOAT16 ?
+            FastllmCudaHalfMergeMOENVFP4SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+                                                          (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                          batch, topk, hidden, inter) :
+            FastllmCudaBFloat16MergeMOENVFP4SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+                                                              (const int32_t*)index.cudaData, (const float*)score.cudaData,
+                                                              batch, topk, hidden, inter);
+        return ok;
+    }
+
+    static bool TryCudaMergeMOELargeBatchFp8Grouped(
+        Data &input, Data &output, const int32_t *indexData, const float *scoreData, int batch, int topk,
+        Data &w1, Data &w2, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
+        int minGroupedBatch = CudaEnvInt("FASTLLM_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH", 16);
+        if (batch < minGroupedBatch || gateType != MoeGateSwiglu || !IsCudaMergeMoeFp8InputType(input.dataType) ||
+            input.dims.size() == 0 || weightsBatch < 4 || (weightsBatch & 1) ||
+            indexData == nullptr || scoreData == nullptr) {
+            return false;
+        }
+        if (weights[0] != nullptr && sharedScale != 0.0f) {
+            return false;
+        }
+
+        const int hidden = input.dims.back();
+        Data *gateup = weights[2];
+        Data *down = weights[3];
+        bool isFp8 = gateup != nullptr && down != nullptr &&
+                     gateup->dataType == DataType::FP8_E4M3 && down->dataType == DataType::FP8_E4M3;
+        bool isNVFP4 = gateup != nullptr && down != nullptr &&
+                       IsCudaMergeMoeNVFP4WeightType(gateup->dataType) && gateup->dataType == down->dataType;
+        if (gateup == nullptr || down == nullptr ||
+            (!isFp8 && !isNVFP4) ||
+            gateup->dims.size() != 2 || down->dims.size() != 2 ||
+            gateup->dims[1] != hidden || gateup->dims[0] != down->dims[1] * 2 ||
+            down->dims[0] != hidden) {
+            return false;
+        }
+
+        int inter = down->dims[1];
+        int experts = weightsBatch / 2 - 1;
+        if (experts <= 0) {
+            return false;
+        }
+
+        std::vector<int> expertCounts(experts, 0);
+        for (int b = 0; b < batch; b++) {
+            for (int j = 0; j < topk; j++) {
+                int expert = indexData[b * topk + j];
+                if (expert < 0 || expert >= experts) {
+                    return false;
+                }
+                expertCounts[expert]++;
+            }
+        }
+
+        std::vector<int> expertStarts(experts, 0);
+        int totalTasks = 0;
+        int maxExpertTasks = 0;
+        for (int e = 0; e < experts; e++) {
+            expertStarts[e] = totalTasks;
+            totalTasks += expertCounts[e];
+            if (expertCounts[e] > maxExpertTasks) {
+                maxExpertTasks = expertCounts[e];
+            }
+        }
+        if (totalTasks <= 0 || maxExpertTasks <= 0) {
+            return false;
+        }
+
+        std::vector<int> offsets = expertStarts;
+        std::vector<int> routeRows(totalTasks);
+        std::vector<float> routeScales(totalTasks);
+        std::vector<int> routePositions((size_t)batch * topk);
+        for (int b = 0; b < batch; b++) {
+            for (int j = 0; j < topk; j++) {
+                int expert = indexData[b * topk + j];
+                int pos = offsets[expert]++;
+                routeRows[pos] = b;
+                routeScales[pos] = scoreData[b * topk + j];
+                routePositions[b * topk + j] = pos;
+            }
+        }
+        if (input.dataType == DataType::FLOAT16) {
+            bool ok = isFp8 ? FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(
+                input, w1, w2, output, weights, weightsBatch,
+                routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
+                batch, topk, totalTasks, maxExpertTasks, hidden, inter) :
+                FastllmCudaHalfMergeMOENVFP4GroupedIndexed(
+                    input, w1, w2, output, weights, weightsBatch,
+                    routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
+                    batch, topk, totalTasks, maxExpertTasks, hidden, inter);
+            return ok;
+        }
+        bool ok = isFp8 ? FastllmCudaBFloat16MergeMOEFP8E4M3GroupedIndexed(
+                input, w1, w2, output, weights, weightsBatch,
+                routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
+                batch, topk, totalTasks, maxExpertTasks, hidden, inter) :
+                FastllmCudaBFloat16MergeMOENVFP4GroupedIndexed(
+                    input, w1, w2, output, weights, weightsBatch,
+                    routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
+                    batch, topk, totalTasks, maxExpertTasks, hidden, inter);
+        return ok;
+    }
+
     void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
-                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType) {
+                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch) {
 // static std::map<std::string, float> mergeMoeTimeCnt;
 // auto st = std::chrono::system_clock::now();
         int curDeviceId = FastllmCudaGetDevice();
@@ -2197,19 +3052,53 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
 // ForceDeviceSync(); mergeMoeTimeCnt["allocate"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
         {
             int batch = input.dims[0];
-            
-            // 确保 index 和 score 在 CPU 上
+
+            if (batch == 1 && index.dims.size() >= 2) {
+                int topk = index.dims[1];
+                if (TryCudaMergeMOEBatch1Fp8Indexed(input, output, index, score, topk,
+                                                    w1, weights, weightsBatch, sharedScale, gateType)) {
+                    return;
+                }
+            } else if (batch > 1 && batch <= 64 && index.dims.size() >= 2) {
+                int topk = index.dims[1];
+                if (TryCudaMergeMOESmallBatchFp8Indexed(input, output, index, score, batch, topk,
+                                                        w1, weights, weightsBatch, sharedScale, gateType)) {
+                    return;
+                }
+            }
+            // batch=1 fast path only needs index on CPU to choose expert weights;
+            // scores can stay on CUDA and be consumed by the grouped down kernel.
             index.ToDevice(DataDevice::CPU);
-            score.ToDevice(DataDevice::CPU);
             ToDataType(index, DataType::INT32);
-            ToDataType(score, DataType::FLOAT32);
             
             int32_t *indexData = (int32_t*)index.cpuData;
-            float *scoreData = (float*)score.cpuData;
             int n = index.dims[0];
             int topk = index.dims[1];
             
             if (batch == 1) {
+                if (score.dataDevice == DataDevice::CUDA && score.dataType == DataType::FLOAT32 &&
+                    TryCudaMergeMOEBatch1Fp8(input, output, indexData, (float*)score.cudaData, true, topk, w1, weights, sharedScale, gateType)) {
+                    return;
+                }
+                if (score.dataDevice == DataDevice::CUDA && score.dataType == DataType::FLOAT32 &&
+                    TryCudaMergeMOEBatch1GGUF(input, output, indexData, (float*)score.cudaData, true, topk,
+                                              w1, weights, weightsBatch, sharedScale, gateType)) {
+                    return;
+                }
+            }
+
+            score.ToDevice(DataDevice::CPU);
+            ToDataType(score, DataType::FLOAT32);
+            float *scoreData = (float*)score.cpuData;
+
+            if (batch == 1) {
+                if (TryCudaMergeMOEBatch1Fp8(input, output, indexData, scoreData, false, topk, w1, weights, sharedScale, gateType)) {
+                    return;
+                }
+                if (TryCudaMergeMOEBatch1GGUF(input, output, indexData, scoreData, false, topk,
+                                              w1, weights, weightsBatch, sharedScale, gateType)) {
+                    return;
+                }
                 std::vector <std::pair <int, float> > v;
                 v.resize(topk + 1);
                 for (int j = 0; j < topk; j++) {
@@ -2247,6 +3136,13 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
 // ForceDeviceSync(); mergeMoeTimeCnt["mul_add"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
                 }
             } else {
+
+                if (CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GROUPED_INDEXED") &&
+                    TryCudaMergeMOELargeBatchFp8Grouped(input, output, indexData, scoreData, batch, topk,
+                                                        w1, w2, weights, weightsBatch, sharedScale, gateType)) {
+                    return;
+                }
+
                 FastllmCudaMemset0(output.cudaData, output.GetBytes());
                 
                 // 计算最大专家数量
@@ -2380,9 +3276,10 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         float sharedScale = floatParams.find("sharedScale") != floatParams.end() ? floatParams.find("sharedScale")->second : 1.0f;
         MoeGateType gateType = intParams.find("gateType") != intParams.end() ?
             (MoeGateType) intParams.find("gateType")->second : MoeGateSwiglu;
+        int weightsBatch = intParams.find("weights___batch") != intParams.end() ? intParams.find("weights___batch")->second : -1;
 
         DoCudaMergeMOE (
-            input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType
+            input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch
         );
     }
 
@@ -2539,7 +3436,13 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         int totalNeededPages = (totalNeededTokens + cache.pageLen - 1) / cache.pageLen;
         int maxPages = cache.pagedKVCacheData->dims[0];
         if (totalNeededPages > maxPages) {
-            ErrorInFastLLM("CudaAppendPagedCacheOp: No more pages available. Need to resize pagedKVCacheData.\n");
+            ErrorInFastLLM("CudaAppendPagedCacheOp: No more pages available. Need to resize pagedKVCacheData. "
+                           "seqLen = " + std::to_string(seqLen) +
+                           ", currentUsedTokens = " + std::to_string(currentUsedTokens) +
+                           ", pageLen = " + std::to_string(cache.pageLen) +
+                           ", currentPages = " + std::to_string((int)cache.pageIndex.size()) +
+                           ", totalNeededPages = " + std::to_string(totalNeededPages) +
+                           ", maxPages = " + std::to_string(maxPages) + ".\n");
         }
 
         if (cache.dims.size() == 0) {
@@ -2678,11 +3581,11 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         for (int i = 0; i < batch; i++) {
             Data *currentCache = currentCaches[i];
             int pageLen = currentCache->pageLen;
-            if (currentCache->lastPageLen < pageLen) {
-                currentCache->lastPageLen++;
-            } else {
-                currentCache->lastPageLen = 0;
+            if (currentCache->pageIndex.empty() || currentCache->lastPageLen >= pageLen) {
                 currentCache->pageIndex.push_back(manager.GetUnusedPageIndex(true));
+                currentCache->lastPageLen = 1;
+            } else {
+                currentCache->lastPageLen++;
             }
         }
     }
@@ -2732,8 +3635,6 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         insertPositions.dataType = DataType::INT32;
         insertIndexs.Resize({batch});
         insertPositions.Resize({batch});
-        insertIndexs.Allocate();
-        insertPositions.Allocate();
         
         // 先在CPU上准备数据
         auto &idxDataHost = insertIndexs.cpuIntDatas;
@@ -2741,27 +3642,82 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         idxDataHost.resize(batch);
         posDataHost.resize(batch);
 
+        int newPageCount = 0;
+        for (int b = 0; b < batch; b++) {
+            Data *pk = pastKeys[b];
+            if (pk->pageIndex.empty() || pk->lastPageLen >= pk->pageLen) {
+                newPageCount++;
+            }
+        }
+
+        std::vector<int> previewNewPages;
+        previewNewPages.reserve(newPageCount);
+        if (newPageCount > 0) {
+            std::lock_guard<std::mutex> guard(manager.pageIndexLocker);
+            for (int i = 0; i < newPageCount && i < (int)manager.freePages.size(); i++) {
+                previewNewPages.push_back(manager.freePages[(int)manager.freePages.size() - 1 - i]);
+            }
+            int trieOffset = newPageCount - (int)previewNewPages.size();
+            for (int i = 0; i < trieOffset && i < (int)manager.triePages.size(); i++) {
+                previewNewPages.push_back(manager.triePages[(int)manager.triePages.size() - 1 - i]);
+            }
+        }
+        AssertInFastLLM((int)previewNewPages.size() >= newPageCount,
+                        "CudaGenerateAppendPagedCacheBatchParamsOp: no enough pages for batch append.\n");
+
+        int newPageOffset = 0;
         for (int b = 0; b < batch; b++) {
             Data *pk = pastKeys[b];
             int pageLen = pk->pageLen;
             int insertIdx, insertPos;
-            if (pk->pageIndex.empty()) {
-                insertIdx = manager.GetUnusedPageIndex(false);
+            if (pk->pageIndex.empty() || pk->lastPageLen >= pageLen) {
+                insertIdx = previewNewPages[newPageOffset++];
                 insertPos = 0;
-            } else if (pk->lastPageLen < pageLen) {
+            } else {
                 insertIdx = pk->pageIndex.back();
                 insertPos = pk->lastPageLen;
-            } else {
-                insertIdx = manager.GetUnusedPageIndex(false);
-                insertPos = 0;
             }
             idxDataHost[b] = insertIdx;
             posDataHost[b] = insertPos;
         }
-        
-        // 拷贝到CUDA设备
-        FastllmCudaCopyFromHostToDevice(insertIndexs.cudaData, idxDataHost.data(), batch * sizeof(int32_t));
-        FastllmCudaCopyFromHostToDevice(insertPositions.cudaData, posDataHost.data(), batch * sizeof(int32_t));
+
+        auto prepareCudaInt = [](Data &data, int count) {
+            int currentDevice = FastllmCudaGetDevice();
+            if (data.isFake) {
+                data.isFake = false;
+                data.cudaData = nullptr;
+                data.cpuData = nullptr;
+                data.expansionSize = 0;
+                data.expansionBytes = 0;
+            } else if (data.dataDevice != DataDevice::CUDA && (data.cpuData != nullptr || data.cudaData != nullptr)) {
+                data.FreeSpace();
+            } else if (data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr) {
+                if (!data.dataDeviceIds.empty() && data.dataDeviceIds[0] != currentDevice) {
+                    data.FreeSpace();
+                } else if (data.dataDeviceIds.empty()) {
+                    int ptrDevice = GetPointerDeviceId(data.cudaData);
+                    if (ptrDevice >= 0 && ptrDevice != currentDevice) {
+                        data.FreeSpace();
+                    }
+                }
+            }
+            for (auto &it : data.multiDeviceDatas) {
+                delete it.second;
+            }
+            data.multiDeviceDatas.clear();
+            data.multiDeviceData = false;
+            data.ClearTensorParallelLayout();
+            data.dataType = DataType::INT32;
+            data.dataDevice = DataDevice::CUDA;
+            data.dataDeviceIds = {currentDevice};
+            data.Resize({count});
+            data.Allocate(false);
+        };
+
+        prepareCudaInt(insertIndexs, batch);
+        prepareCudaInt(insertPositions, batch);
+        FastllmCudaCopyFromHostToDevice(insertIndexs.cudaData, (void*)idxDataHost.data(), batch * sizeof(int32_t));
+        FastllmCudaCopyFromHostToDevice(insertPositions.cudaData, (void*)posDataHost.data(), batch * sizeof(int32_t));
     }
 
     void DoCudaAttentionPagedBatch(Data &q, Data &kCaches, Data &vCaches, Data &qSizes, Data &pageSizes, Data &pageIndexs, Data &lastPageLens, Data &output, int group, float scale, int attentionType, bool inited) {
@@ -2782,7 +3738,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         float scale = floatParams.find("scale") != floatParams.end() ? floatParams.find("scale")->second : 1.0;
         int attentionType = intParams.find("attentionType") != intParams.end() ? intParams.find("attentionType")->second : 0;
         bool inited = intParams.find("inited") != intParams.end() ? (intParams.find("inited")->second != 0) : false;
-        output.Allocate();
+        output.Allocate(false);
         DoCudaAttentionPagedBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale, attentionType, inited);  
     }
 
@@ -2815,7 +3771,11 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         for (int b = 0; b < batch; b++) {
             totalPages += pastKeys[b]->pageIndex.size();
         }
-        pageIndexsHost.resize(totalPages);
+        int totalPageSlots = std::max(totalPages, 1);
+        pageIndexsHost.resize(totalPageSlots);
+        if (totalPages == 0) {
+            pageIndexsHost[0] = 0;
+        }
 
         qSizes.dataType = DataType::INT32;
         pageSizes.dataType = DataType::INT32;
@@ -2824,16 +3784,16 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         qSizes.Resize({batch + 1});
         pageSizes.Resize({batch + 1});
         lastPageLens.Resize({batch});
-        pageIndexs.Resize({std::max(totalPages, 1)});
+        pageIndexs.Resize({totalPageSlots});
 
-        // 分配输出内存
-        qSizes.Allocate();
-        pageSizes.Allocate();
-        lastPageLens.Allocate();
-        pageIndexs.Allocate();
-        
         // 生成qSizes: 如果有 seqLens 则按 seqLens 的前缀和，否则按 [0, 1, 2, ..., batch]
         int seqLensSize = intParams.find("seqLens___size") != intParams.end() ? intParams.find("seqLens___size")->second : 0;
+        bool lastPageLensOnDevice = seqLensSize == 0 &&
+            intParams.find("lastPageLensOnDevice") != intParams.end() &&
+            intParams.find("lastPageLensOnDevice")->second != 0 &&
+            lastPageLens.dataDevice == DataDevice::CUDA &&
+            lastPageLens.cudaData != nullptr &&
+            lastPageLens.expansionSize >= (uint64_t)batch;
         qSizesHost[0] = 0;
         if (seqLensSize > 0) {
             for (int b = 0; b < batch; b++) {
@@ -2862,26 +3822,52 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             // 设置lastPageLen
             lastPageLensHost[b] = pastKeys[b]->lastPageLen;
         }
-        
-        // 拷贝到对应设备
-        FastllmCudaCopyFromHostToDevice(qSizes.cudaData, qSizesHost.data(), (batch + 1) * sizeof(int32_t));
-        FastllmCudaCopyFromHostToDevice(pageSizes.cudaData, pageSizesHost.data(), (batch + 1) * sizeof(int32_t));
-        FastllmCudaCopyFromHostToDevice(lastPageLens.cudaData, lastPageLensHost.data(), batch * sizeof(int32_t));
-        if (totalPages > 0) {
-            FastllmCudaCopyFromHostToDevice(pageIndexs.cudaData, pageIndexsHost.data(), totalPages * sizeof(int32_t));
-        }
 
-        auto invalidateReplicas = [](Data &d) {
-            for (auto &it : d.multiDeviceDatas) {
+        auto prepareCudaInt = [](Data &data, int count) {
+            int currentDevice = FastllmCudaGetDevice();
+            if (data.isFake) {
+                data.isFake = false;
+                data.cudaData = nullptr;
+                data.cpuData = nullptr;
+                data.expansionSize = 0;
+                data.expansionBytes = 0;
+            } else if (data.dataDevice != DataDevice::CUDA && (data.cpuData != nullptr || data.cudaData != nullptr)) {
+                data.FreeSpace();
+            } else if (data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr) {
+                if (!data.dataDeviceIds.empty() && data.dataDeviceIds[0] != currentDevice) {
+                    data.FreeSpace();
+                } else if (data.dataDeviceIds.empty()) {
+                    int ptrDevice = GetPointerDeviceId(data.cudaData);
+                    if (ptrDevice >= 0 && ptrDevice != currentDevice) {
+                        data.FreeSpace();
+                    }
+                }
+            }
+            for (auto &it : data.multiDeviceDatas) {
                 delete it.second;
             }
-            d.multiDeviceDatas.clear();
-            d.multiDeviceData = false;
-            d.ClearTensorParallelLayout();
+            data.multiDeviceDatas.clear();
+            data.multiDeviceData = false;
+            data.ClearTensorParallelLayout();
+            data.dataType = DataType::INT32;
+            data.dataDevice = DataDevice::CUDA;
+            data.dataDeviceIds = {currentDevice};
+            data.Resize({count});
+            data.Allocate(false);
         };
-        invalidateReplicas(qSizes);
-        invalidateReplicas(pageSizes);
-        invalidateReplicas(pageIndexs);
-        invalidateReplicas(lastPageLens);
+
+        prepareCudaInt(qSizes, batch + 1);
+        prepareCudaInt(pageSizes, batch + 1);
+        prepareCudaInt(pageIndexs, totalPageSlots);
+        if (!lastPageLensOnDevice) {
+            prepareCudaInt(lastPageLens, batch);
+        }
+
+        FastllmCudaCopyFromHostToDevice(qSizes.cudaData, (void*)qSizesHost.data(), (batch + 1) * sizeof(int32_t));
+        FastllmCudaCopyFromHostToDevice(pageSizes.cudaData, (void*)pageSizesHost.data(), (batch + 1) * sizeof(int32_t));
+        FastllmCudaCopyFromHostToDevice(pageIndexs.cudaData, (void*)pageIndexsHost.data(), totalPageSlots * sizeof(int32_t));
+        if (!lastPageLensOnDevice) {
+            FastllmCudaCopyFromHostToDevice(lastPageLens.cudaData, (void*)lastPageLensHost.data(), batch * sizeof(int32_t));
+        }
     }
 }

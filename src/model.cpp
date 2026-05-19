@@ -9,6 +9,8 @@
 #include <iomanip>
 #include <cstdlib>
 #include <cmath>
+#include <climits>
+#include <algorithm>
 
 #include "chatglm.h"
 #include "moss.h"
@@ -19,6 +21,7 @@
 #include "qwen3_moe.h"
 #include "qwen3_next.h"
 #include "qwen3_5.h"
+#include "step3p5.h"
 #include "minimax_m2.h"
 #include "hunyuan.h"
 #include "deepseekv2.h"
@@ -191,6 +194,93 @@ namespace fastllm {
         this->moeDeviceMap = GetMoeDeviceMap();
     }
 
+    void basellm::AddSpecialWeight(const std::string &weightName, const std::string &weightType, int layerId) {
+        this->specialWeights[weightName] = weightType;
+        this->specialWeightLayerIds[weightName] = layerId;
+    }
+
+    static bool DeviceNameMatchesType(const std::string &deviceName, const std::string &deviceType) {
+        if (deviceName == deviceType) {
+            return true;
+        }
+        return deviceName.size() > deviceType.size() &&
+               deviceName.compare(0, deviceType.size(), deviceType) == 0 &&
+               deviceName[deviceType.size()] == ':';
+    }
+
+    static std::string GetSpecialWeightSelectedDevice(const basellm *model, const std::string &weightName) {
+        if (model->specialWeights.find(weightName) == model->specialWeights.end() || model->moeDeviceMap.empty()) {
+            return "";
+        }
+        auto layerIt = model->specialWeightLayerIds.find(weightName);
+        if (layerIt == model->specialWeightLayerIds.end() || layerIt->second < 0) {
+            return "";
+        }
+        return SelectDeviceFromMap(model->moeDeviceMap, layerIt->second + 1, model->block_cnt);
+    }
+
+    static std::string GetMoeWeightSelectedDevice(const basellm *model, const std::string &weightName) {
+        if (model == nullptr || model->moeDeviceMap.empty()) {
+            return "";
+        }
+        std::string selectedDevice = GetSpecialWeightSelectedDevice(model, weightName);
+        if (!selectedDevice.empty()) {
+            return selectedDevice;
+        }
+        if (model->moeLinears.find(weightName) == model->moeLinears.end()) {
+            return "";
+        }
+        for (auto &mergeRule : model->weightMergeRules) {
+            for (auto &rule : mergeRule.rules) {
+                if (std::find(rule.inputs.begin(), rule.inputs.end(), weightName) == rule.inputs.end()) {
+                    continue;
+                }
+                selectedDevice = GetSpecialWeightSelectedDevice(model, rule.output);
+                if (!selectedDevice.empty()) {
+                    return selectedDevice;
+                }
+            }
+        }
+        return "";
+    }
+
+    bool basellm::ShouldRegisterSpecialWeightForDeviceType(const std::string &weightName, const std::string &deviceType) const {
+        return this->ShouldRegisterSpecialWeightForDeviceTypes(weightName, {deviceType});
+    }
+
+    bool basellm::ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const {
+        if (!GetFastllmEnv().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
+            return false;
+        }
+        std::string selectedDevice = GetSpecialWeightSelectedDevice(this, weightName);
+        if (selectedDevice.empty()) {
+            return true;
+        }
+        for (auto &deviceType : deviceTypes) {
+            if (DeviceNameMatchesType(selectedDevice, deviceType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool basellm::MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const {
+        std::string selectedDevice = GetSpecialWeightSelectedDevice(this, weightName);
+        if (!DeviceNameMatchesType(selectedDevice, "cuda")) {
+            return false;
+        }
+#ifdef USE_CUDA
+        if (data.isDiskWeight || (data.dataDevice == DataDevice::CPU && data.cpuData == nullptr && data.numasData.empty())) {
+            return false;
+        }
+        std::map <int, int> ratios;
+        data.ToDevice(DataDevice::CUDA, ParseDeviceIds(selectedDevice, "cuda", ratios));
+        return true;
+#else
+        return false;
+#endif
+    }
+
     void basellm::SaveLowBitModel(const std::string &fileName, int bit) {
         this->weight.SaveLowBitModel(fileName, bit);
     }
@@ -255,6 +345,9 @@ namespace fastllm {
             model->model_type = "qwen3";
         } else if (modelType == "qwen3_5" || modelType == "qwen3_5_moe" || modelType == "qwen3_5_moe_text") {
             model = new Qwen3_5Model();
+            model->model_type = modelType;
+        } else if (modelType == "step3p5") {
+            model = new Step3p5Model();
             model->model_type = modelType;
         } else if (modelType == "phi3") {
             model = new Phi3Model();
@@ -343,6 +436,8 @@ namespace fastllm {
 
     static std::string FindSafeTensorScaleTensorName(const SafeTensors &safeTensors,
                                                      const std::string &tensorName);
+    static std::string FindSafeTensorScale2TensorName(const SafeTensors &safeTensors,
+                                                      const std::string &tensorName);
     static bool IsPackedFP4Tensor(const SafeTensors &safeTensors, const std::string &name);
 
     struct SafeTensorItem {
@@ -386,16 +481,27 @@ namespace fastllm {
 
         struct FP8E4M3ToFP32Manager fp8e4m3tofp32;
 
-        void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale) {
-            AssertInFastLLM(this->shape.size() == 2 && scale.shape.size() == 2, "CreateBufferWithScale error: shape.size() should be 2.");
+        void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale, SafeTensorItem *scale2 = nullptr) {
+            AssertInFastLLM(this->shape.size() >= 2 && scale.shape.size() >= 2,
+                            "CreateBufferWithScale error: shape.size() should be >= 2.");
             bool isFp8 = this->dtype == "F8_E4M3";
-            bool isPackedFp4 = this->dtype == "I8";
+            bool isPackedFp4 = this->dtype == "I8" || this->dtype == "U8";
             if (!isFp8 && !isPackedFp4) {
-                ErrorInFastLLM("CreateBufferWithScale error: dtype should be FP8_E4M3 or packed FP4 I8");
+                ErrorInFastLLM("CreateBufferWithScale error: dtype should be FP8_E4M3 or packed FP4 I8/U8");
             }
-            int n = this->shape[0], packedM = this->shape[1];
+            long long n64 = 1, ns64 = 1;
+            for (int i = 0; i + 1 < (int)this->shape.size(); i++) {
+                n64 *= this->shape[i];
+            }
+            for (int i = 0; i + 1 < (int)scale.shape.size(); i++) {
+                ns64 *= scale.shape[i];
+            }
+            AssertInFastLLM(n64 <= INT_MAX && ns64 <= INT_MAX &&
+                            this->shape.back() <= INT_MAX && scale.shape.back() <= INT_MAX,
+                            "CreateBufferWithScale error: shape is too large.");
+            int n = (int)n64, packedM = (int)this->shape.back();
             int m = isPackedFp4 ? packedM * 2 : packedM;
-            int ns = scale.shape[0], ms = scale.shape[1];
+            int ns = (int)ns64, ms = (int)scale.shape.back();
             int blockN = n / ns, blockM = m / ms;
 
             while ((blockN & -blockN) != blockN && blockN < n) {
@@ -406,28 +512,119 @@ namespace fastllm {
             }
             ClearBuffer();
 
-            if (dstType == DataType::FP8_E4M3 || dstType == DataType::NVFP4) {
+            if (dstType == DataType::FP8_E4M3 || dstType == DataType::NVFP4 ||
+                dstType == DataType::NVFP4_BLOCK_16 || dstType == DataType::NVFP4_BLOCK_16_E8M0) {
                 if (dstType == DataType::FP8_E4M3 && !isFp8) {
                     ErrorInFastLLM("CreateBufferWithScale error: packed FP4 cannot be loaded as FP8_E4M3.");
                 }
                 if (dstType == DataType::NVFP4 && !isPackedFp4) {
                     ErrorInFastLLM("CreateBufferWithScale error: only packed FP4 I8 can be loaded as NVFP4.");
                 }
+                if (dstType == DataType::NVFP4 && scale.dtype != "F8_E8M0") {
+                    ErrorInFastLLM("CreateBufferWithScale error: NVFP4 scale should be F8_E8M0.");
+                }
+                if ((dstType == DataType::NVFP4_BLOCK_16 || dstType == DataType::NVFP4_BLOCK_16_E8M0) && !isPackedFp4) {
+                    ErrorInFastLLM("CreateBufferWithScale error: only packed FP4 I8/U8 can be loaded as NVFP4_BLOCK_16.");
+                }
                 this->blockK = blockN;
                 this->blockM = blockM;
-                size_t dataBytes = dstType == DataType::NVFP4 ? (size_t)n * (m / 2) : (size_t)n * m;
-                buffer = new uint8_t[dataBytes];
+                if (dstType == DataType::NVFP4_BLOCK_16 || dstType == DataType::NVFP4_BLOCK_16_E8M0) {
+                    AssertInFastLLM(blockM == 16,
+                                    "CreateBufferWithScale error: NVFP4_BLOCK_16 requires blockM = 16.");
+                    AssertInFastLLM(scale.bytes == (size_t)ns * ms,
+                                    "CreateBufferWithScale error: NVFP4_BLOCK_16 scale bytes mismatch.");
+                    if (dstType == DataType::NVFP4_BLOCK_16 && scale.dtype != "F8_E4M3") {
+                        ErrorInFastLLM("CreateBufferWithScale error: NVFP4_BLOCK_16 scale should be F8_E4M3.");
+                    }
+                    if (dstType == DataType::NVFP4_BLOCK_16_E8M0 && scale.dtype != "F8_E8M0") {
+                        ErrorInFastLLM("CreateBufferWithScale error: NVFP4_BLOCK_16_E8M0 scale should be F8_E8M0.");
+                    }
+                    float scale2Value = 1.0f;
+                    if (scale2 != nullptr) {
+                        scale2->CreateBuffer(DataType::FLOAT32);
+                        AssertInFastLLM(scale2->len == 1,
+                                        "CreateBufferWithScale error: NVFP4 scale2 should be scalar.");
+                        scale2Value = ((float*)scale2->buffer)[0];
+                    }
+
+                    size_t blockBytes = dstType == DataType::NVFP4_BLOCK_16 ? 8 + sizeof(float) : 9;
+                    size_t scaleCols = (m - 1) / 16 + 1;
+                    size_t outputBytes = GetDataBytes(dstType, n, m);
+                    std::vector<uint8_t> packed(this->bytes);
+                    std::vector<uint8_t> scaleBytes(scale.bytes);
+                    FILE *fw = fopen(this->fileName.c_str(), "rb");
+#if defined(_WIN32) || defined(_WIN64)
+                    _fseeki64(fw, this->data_offsets[0], 0);
+#else
+                    fseek(fw, this->data_offsets[0], 0);
+#endif
+                    size_t ret = fread(packed.data(), 1, this->bytes, fw);
+                    fclose(fw);
+                    AssertInFastLLM(ret == this->bytes,
+                                    "CreateBufferWithScale error: read NVFP4_BLOCK_16 weight failed.");
+                    FILE *fs = fopen(scale.fileName.c_str(), "rb");
+#if defined(_WIN32) || defined(_WIN64)
+                    _fseeki64(fs, scale.data_offsets[0], 0);
+#else
+                    fseek(fs, scale.data_offsets[0], 0);
+#endif
+                    ret = fread(scaleBytes.data(), 1, scale.bytes, fs);
+                    fclose(fs);
+                    AssertInFastLLM(ret == scale.bytes,
+                                    "CreateBufferWithScale error: read NVFP4_BLOCK_16 scale failed.");
+
+                    buffer = new uint8_t[outputBytes];
+                    memset(buffer, 0, outputBytes);
+                    for (int i = 0; i < n; i++) {
+                        const uint8_t *srcRow = packed.data() + (size_t)i * packedM;
+                        uint8_t *dstRow = buffer + (size_t)i * scaleCols * blockBytes;
+                        for (size_t bj = 0; bj < scaleCols; bj++) {
+                            uint8_t *dstBlock = dstRow + bj * blockBytes;
+                            size_t srcOffset = bj * 8;
+                            size_t copyBytes = std::min((size_t)8, (size_t)packedM - srcOffset);
+                            memcpy(dstBlock, srcRow + srcOffset, copyBytes);
+                            uint8_t scaleByte = scaleBytes[(size_t)i * ms + bj];
+                            if (dstType == DataType::NVFP4_BLOCK_16_E8M0) {
+                                dstBlock[8] = scaleByte;
+                            } else {
+                                float curScale = fp8e4m3tofp32.dict[scaleByte] * scale2Value;
+                                memcpy(dstBlock + 8, &curScale, sizeof(float));
+                            }
+                        }
+                    }
+                    return;
+                }
+                size_t dataBytes = dstType == DataType::NVFP4 ? GetNVFP4WeightBytes(n, m) : (size_t)n * m;
+                size_t scaleBytes = dstType == DataType::NVFP4 ? scale.bytes : 0;
+                buffer = new uint8_t[dataBytes + scaleBytes];
                 FILE *fi = fopen(this->fileName.c_str(), "rb");
 #if defined(_WIN32) || defined(_WIN64)
                 _fseeki64(fi, this->data_offsets[0], 0);
 #else
                 fseek(fi, this->data_offsets[0], 0);
 #endif
-                int ret = fread(buffer, 1, this->bytes, fi);
+                size_t ret = fread(buffer, 1, this->bytes, fi);
                 fclose(fi);
+                AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
+                                "CreateBufferWithScale error: scaled data bytes mismatch.");
 
-                scalesBuffer = new float[ns * ms];
-                memcpy(scalesBuffer, scale.buffer, ns * ms * sizeof(float));
+                if (dstType == DataType::NVFP4) {
+                    AssertInFastLLM(scale.bytes == GetNVFP4ScaleBytes(n, m, blockN, blockM),
+                                    "CreateBufferWithScale error: NVFP4 scale bytes mismatch.");
+                    FILE *fs = fopen(scale.fileName.c_str(), "rb");
+#if defined(_WIN32) || defined(_WIN64)
+                    _fseeki64(fs, scale.data_offsets[0], 0);
+#else
+                    fseek(fs, scale.data_offsets[0], 0);
+#endif
+                    ret = fread(buffer + dataBytes, 1, scale.bytes, fs);
+                    fclose(fs);
+                    AssertInFastLLM(ret == scale.bytes,
+                                    "CreateBufferWithScale error: read NVFP4 scale failed.");
+                } else {
+                    scalesBuffer = new float[ns * ms];
+                    memcpy(scalesBuffer, scale.buffer, ns * ms * sizeof(float));
+                }
             } else {
                 buffer = new uint8_t[n * m * sizeof(float)];
                 float *floatBuffer = (float*)buffer;
@@ -690,14 +887,43 @@ namespace fastllm {
         }
     };
 
-    static bool IsPackedFP4Tensor(const SafeTensors &safeTensors, const std::string &name) {
+    static bool IsPackedFP4StorageDType(const std::string &dtype) {
+        return dtype == "I8" || dtype == "U8";
+    }
+
+    static bool TryGetPackedFP4DataType(const SafeTensors &safeTensors, const std::string &name,
+                                        DataType &dataType) {
         auto it = safeTensors.itmeDict.find(name);
-        if (it == safeTensors.itmeDict.end() || it->second.dtype != "I8") {
+        if (it == safeTensors.itmeDict.end() || !IsPackedFP4StorageDType(it->second.dtype)) {
             return false;
         }
         std::string scaleName = FindSafeTensorScaleTensorName(safeTensors, name);
         auto scaleIt = safeTensors.itmeDict.find(scaleName);
-        return scaleIt != safeTensors.itmeDict.end() && scaleIt->second.dtype == "F8_E8M0";
+        if (scaleIt == safeTensors.itmeDict.end()) {
+            return false;
+        }
+        if (scaleIt->second.dtype == "F8_E8M0") {
+            dataType = DataType::NVFP4;
+            return true;
+        }
+        if (scaleIt->second.dtype == "F8_E4M3") {
+            dataType = DataType::NVFP4_BLOCK_16;
+            return true;
+        }
+        return false;
+    }
+
+    static bool IsPackedFP4Tensor(const SafeTensors &safeTensors, const std::string &name) {
+        DataType dataType;
+        return TryGetPackedFP4DataType(safeTensors, name, dataType);
+    }
+
+    static void ResolvePackedFP4DataType(const SafeTensors &safeTensors, const std::string &name,
+                                         DataType &dataType) {
+        DataType packedDataType;
+        if (TryGetPackedFP4DataType(safeTensors, name, packedDataType)) {
+            dataType = packedDataType;
+        }
     }
 
     static bool IsSafeTensorQuantScaleTensorName(const SafeTensors &safeTensors,
@@ -705,7 +931,7 @@ namespace fastllm {
         auto isQuantTensor = [&](const std::string &candidate) {
             auto it = safeTensors.itmeDict.find(candidate);
             return it != safeTensors.itmeDict.end() &&
-                   (it->second.dtype == "F8_E4M3" || it->second.dtype == "I8");
+                   (it->second.dtype == "F8_E4M3" || IsPackedFP4StorageDType(it->second.dtype));
         };
         if (StringEndWith(name, "_scale_inv")) {
             return isQuantTensor(name.substr(0, name.size() - strlen("_scale_inv")));
@@ -718,6 +944,12 @@ namespace fastllm {
         }
         if (StringEndWith(name, ".scale")) {
             return isQuantTensor(name.substr(0, name.size() - strlen(".scale")) + ".weight");
+        }
+        if (StringEndWith(name, ".weight_scale")) {
+            return isQuantTensor(name.substr(0, name.size() - strlen(".weight_scale")) + ".weight");
+        }
+        if (StringEndWith(name, ".weight_scale_2")) {
+            return isQuantTensor(name.substr(0, name.size() - strlen(".weight_scale_2")) + ".weight");
         }
         return false;
     }
@@ -732,6 +964,7 @@ namespace fastllm {
             std::string prefix = tensorName.substr(0, tensorName.size() - strlen(".weight"));
             candidates.push_back(prefix + ".scale_inv");
             candidates.push_back(prefix + ".scale");
+            candidates.push_back(prefix + ".weight_scale");
         }
         for (auto &candidate : candidates) {
             if (safeTensors.itmeDict.find(candidate) != safeTensors.itmeDict.end()) {
@@ -741,18 +974,27 @@ namespace fastllm {
         return "";
     }
 
-    static bool UseDiskMoeDevice() {
-        auto moeDeviceMap = GetMoeDeviceMap();
-        for (auto &it : moeDeviceMap) {
-            if (StartWith(it.first, "disk")) {
-                return true;
+    static std::string FindSafeTensorScale2TensorName(const SafeTensors &safeTensors,
+                                                      const std::string &tensorName) {
+        std::vector<std::string> candidates = {
+            tensorName + "_scale_2",
+        };
+        if (StringEndWith(tensorName, ".weight")) {
+            std::string prefix = tensorName.substr(0, tensorName.size() - strlen(".weight"));
+            candidates.push_back(prefix + ".weight_scale_2");
+        }
+        for (auto &candidate : candidates) {
+            if (safeTensors.itmeDict.find(candidate) != safeTensors.itmeDict.end()) {
+                return candidate;
             }
         }
-        return false;
+        return "";
     }
 
-    static bool IsDiskMoeWeight(basellm *model, const std::string &weightName, bool useDiskMoe) {
-        return useDiskMoe && model != nullptr && model->moeLinears.find(weightName) != model->moeLinears.end();
+    static bool IsDiskMoeWeight(basellm *model, const std::string &weightName) {
+        return model != nullptr &&
+               model->moeLinears.find(weightName) != model->moeLinears.end() &&
+               DeviceNameMatchesType(GetMoeWeightSelectedDevice(model, weightName), "disk");
     }
 
     static bool GetDiskSourceDataType(const std::string &dtype, DataType &dataType) {
@@ -779,20 +1021,15 @@ namespace fastllm {
         return dataType == DataType::FLOAT32 ||
                dataType == DataType::FLOAT16 ||
                dataType == DataType::BFLOAT16 ||
-               dataType == DataType::FP8_E4M3;
+               dataType == DataType::FP8_E4M3 ||
+               dataType == DataType::NVFP4;
     }
 
-    static void SetDiskWeightMeta(Data &weight, const SafeTensorItem &tensor, DataType targetDataType,
-                                  SafeTensorItem *scaleTensor = nullptr) {
-        DataType sourceDataType;
-        if (!GetDiskSourceDataType(tensor.dtype, sourceDataType) || !IsDiskTargetDataType(targetDataType)) {
-            ErrorInFastLLM("Disk MoE only supports F32/F16/BF16/FP8 safetensors: " + weight.name + "\n");
-        }
-        if (scaleTensor != nullptr && (sourceDataType != DataType::FP8_E4M3 || targetDataType != DataType::FP8_E4M3)) {
-            ErrorInFastLLM("Disk MoE only supports scaled weights for FP8 expert tensors: " + weight.name + "\n");
-        }
-        weight.dataType = sourceDataType;
+    static void ResetDiskWeightMeta(Data &weight, DataType dataType) {
+        std::vector<int> dims = weight.dims;
+        weight.dataType = dataType;
         weight.UpdateUnitSize();
+        weight.Resize(dims);
         weight.isDiskWeight = true;
         weight.diskWeightParts.clear();
         weight.weightType = WeightType::LINEAR;
@@ -807,18 +1044,86 @@ namespace fastllm {
         weight.perChannelsConfigs.clear();
         weight.blockK = -1;
         weight.blockM = -1;
+        weight.perChannelAxis = -1;
+        weight.group = -1;
+        weight.groupCnt = -1;
+        weight.IsRepacked = false;
+    }
+
+    static void ReadDiskTensorRange(const std::string &fileName, long long offset,
+                                    uint8_t *dst, uint64_t bytes) {
+        std::ifstream fin(fileName, std::ios::binary);
+        if (!fin.good()) {
+            ErrorInFastLLM("Disk MoE can't open weight file: " + fileName + "\n");
+        }
+        fin.seekg(offset, std::ios::beg);
+        fin.read((char*)dst, bytes);
+        if ((uint64_t)fin.gcount() != bytes) {
+            ErrorInFastLLM("Disk MoE read weight metadata failed: " + fileName + "\n");
+        }
+    }
+
+    static int ReadDiskMetaInt(const std::vector<uint8_t> &buffer, size_t &offset) {
+        AssertInFastLLM(offset + sizeof(int) <= buffer.size(),
+                        "Disk MoE fastllm metadata is truncated.\n");
+        int value;
+        memcpy(&value, buffer.data() + offset, sizeof(int));
+        offset += sizeof(int);
+        return value;
+    }
+
+    static float ReadDiskMetaFloat(const std::vector<uint8_t> &buffer, size_t &offset) {
+        AssertInFastLLM(offset + sizeof(float) <= buffer.size(),
+                        "Disk MoE fastllm metadata is truncated.\n");
+        float value;
+        memcpy(&value, buffer.data() + offset, sizeof(float));
+        offset += sizeof(float);
+        return value;
+    }
+
+    static void SetDiskWeightMeta(Data &weight, const SafeTensorItem &tensor, DataType targetDataType,
+                                  SafeTensorItem *scaleTensor = nullptr) {
+        DataType sourceDataType;
+        if (IsPackedFP4StorageDType(tensor.dtype) && targetDataType == DataType::NVFP4) {
+            sourceDataType = DataType::NVFP4;
+        } else if (!GetDiskSourceDataType(tensor.dtype, sourceDataType)) {
+            ErrorInFastLLM("Disk MoE only supports F32/F16/BF16/FP8/NVFP4 safetensors: " + weight.name + "\n");
+        }
+        if (!IsDiskTargetDataType(targetDataType)) {
+            ErrorInFastLLM("Disk MoE unsupported target dtype: " + weight.name + "\n");
+        }
+        if (scaleTensor != nullptr &&
+            !((sourceDataType == DataType::FP8_E4M3 && targetDataType == DataType::FP8_E4M3) ||
+              (sourceDataType == DataType::NVFP4 && targetDataType == DataType::NVFP4))) {
+            ErrorInFastLLM("Disk MoE only supports scaled weights for FP8/NVFP4 expert tensors: " + weight.name + "\n");
+        }
+        ResetDiskWeightMeta(weight, sourceDataType);
 
         DiskWeightPart part;
         part.fileName = tensor.fileName;
         part.fileOffset = (long long)tensor.data_offsets[0];
         part.bytes = tensor.bytes;
         part.sourceDataType = sourceDataType;
-        part.dims = tensor.intShape;
+        part.dims = weight.dims;
         weight.diskWeightParts.push_back(part);
 
         if (scaleTensor != nullptr) {
-            int n = tensor.shape[0], m = tensor.shape[1];
-            int ns = scaleTensor->shape[0], ms = scaleTensor->shape[1];
+            long long n64 = 1, ns64 = 1;
+            for (int i = 0; i + 1 < (int)tensor.shape.size(); i++) {
+                n64 *= tensor.shape[i];
+            }
+            for (int i = 0; i + 1 < (int)scaleTensor->shape.size(); i++) {
+                ns64 *= scaleTensor->shape[i];
+            }
+            AssertInFastLLM(n64 <= INT_MAX && ns64 <= INT_MAX &&
+                            tensor.shape.back() <= INT_MAX && scaleTensor->shape.back() <= INT_MAX,
+                            "Disk MoE scaled tensor shape is too large: " + weight.name + "\n");
+            int n = (int)n64;
+            int m = (int)tensor.shape.back();
+            if (targetDataType == DataType::NVFP4) {
+                m *= 2;
+            }
+            int ns = (int)ns64, ms = (int)scaleTensor->shape.back();
             int blockK = n / ns, blockM = m / ms;
             while ((blockK & -blockK) != blockK && blockK < n) {
                 blockK++;
@@ -828,9 +1133,162 @@ namespace fastllm {
             }
             weight.blockK = blockK;
             weight.blockM = blockM;
-            weight.scales.resize(ns * ms);
-            memcpy(weight.scales.data(), scaleTensor->buffer, ns * ms * sizeof(float));
+            if (targetDataType == DataType::NVFP4 && scaleTensor->dtype == "F8_E8M0") {
+                AssertInFastLLM(scaleTensor->bytes == GetNVFP4ScaleBytes(n, m, blockK, blockM),
+                                "Disk MoE NVFP4 scale tensor bytes mismatch: " + weight.name + "\n");
+                DiskWeightPart scalePart;
+                scalePart.fileName = scaleTensor->fileName;
+                scalePart.fileOffset = (long long)scaleTensor->data_offsets[0];
+                scalePart.bytes = scaleTensor->bytes;
+                scalePart.sourceDataType = DataType::INT8;
+                scalePart.dims = {(int)scaleTensor->bytes};
+                scalePart.isScalePart = true;
+                weight.diskWeightParts.push_back(scalePart);
+                weight.scales.clear();
+            } else {
+                weight.scales.resize(ns * ms);
+                memcpy(weight.scales.data(), scaleTensor->buffer, ns * ms * sizeof(float));
+            }
         }
+    }
+
+    static void SetDiskFastllmWeightMeta(Data &weight, const SafeTensorItem &tensor) {
+        std::vector<uint8_t> header(sizeof(int) * 5);
+        ReadDiskTensorRange(tensor.fileName, (long long)tensor.data_offsets[0],
+                            header.data(), header.size());
+        size_t headerOffset = 0;
+        int version = ReadDiskMetaInt(header, headerOffset);
+        if (version != 1 && version != 2) {
+            ErrorInFastLLM("Disk MoE only supports quantized fastllm expert weights: " + weight.name + "\n");
+        }
+        DataType dataType = (DataType)ReadDiskMetaInt(header, headerOffset);
+        if (dataType == DataType::FLOAT32 || dataType == DataType::FLOAT16 ||
+            dataType == DataType::BFLOAT16 || dataType == DataType::INT32 ||
+            dataType == DataType::INT32PARAM) {
+            ErrorInFastLLM("Disk MoE unsupported fastllm expert dtype: " + weight.name + "\n");
+        }
+
+        int fastllmGgmlType = -1;
+        if (dataType == DataType::DATA_GGUF_FORMAT) {
+            size_t offset = sizeof(int) * 2;
+            fastllmGgmlType = ReadDiskMetaInt(header, offset);
+            weight.ggmlType = fastllmGgmlType;
+        }
+        ResetDiskWeightMeta(weight, dataType);
+        uint64_t payloadOffset = sizeof(int) * 2;
+        bool compactFastllmNVFP4 = false;
+
+        if (dataType == DataType::DATA_GGUF_FORMAT) {
+            weight.ggmlType = fastllmGgmlType;
+            weight.isGGUFData = true;
+            weight.Resize(weight.dims);
+            payloadOffset += sizeof(int);
+            weight.expansionBytes = weight.GetBytes();
+        } else if (dataType == DataType::FP8_E4M3 || dataType == DataType::NVFP4) {
+            size_t offset = sizeof(int) * 2;
+            weight.blockK = ReadDiskMetaInt(header, offset);
+            weight.blockM = ReadDiskMetaInt(header, offset);
+            int scaleLen = ReadDiskMetaInt(header, offset);
+            AssertInFastLLM(scaleLen >= 0, "Disk MoE fastllm scale length is invalid: " + weight.name + "\n");
+            if (version == 2 && dataType == DataType::NVFP4) {
+                AssertInFastLLM(scaleLen == (int)GetNVFP4ScaleBytes(weight.dims[0], weight.dims[1], weight.blockK, weight.blockM),
+                                "Disk MoE fastllm NVFP4 compact scale length is invalid: " + weight.name + "\n");
+                weight.scales.clear();
+                payloadOffset = sizeof(int) * 5;
+                compactFastllmNVFP4 = true;
+            } else {
+                std::vector<uint8_t> meta(sizeof(int) * 5 + (uint64_t)scaleLen * sizeof(float));
+                ReadDiskTensorRange(tensor.fileName, (long long)tensor.data_offsets[0],
+                                    meta.data(), meta.size());
+                size_t metaOffset = sizeof(int) * 5;
+                weight.scales.resize(scaleLen);
+                if (scaleLen > 0) {
+                    memcpy(weight.scales.data(), meta.data() + metaOffset, (uint64_t)scaleLen * sizeof(float));
+                }
+                payloadOffset = meta.size();
+            }
+        } else if (dataType == DataType::INT8 || dataType == DataType::INT4 ||
+                   dataType == DataType::INT4_NOZERO) {
+            size_t offset = sizeof(int) * 2;
+            weight.perChannelAxis = ReadDiskMetaInt(header, offset);
+            int k = weight.perChannelAxis == -1 ? 1 : weight.dims[weight.perChannelAxis];
+            std::vector<uint8_t> meta(sizeof(int) * 3 + (uint64_t)k * 2 * sizeof(float));
+            ReadDiskTensorRange(tensor.fileName, (long long)tensor.data_offsets[0],
+                                meta.data(), meta.size());
+            size_t metaOffset = sizeof(int) * 3;
+            weight.perChannelsConfigs.resize(k);
+            weight.mins.resize(k);
+            weight.scales.resize(k);
+            weight.zeros.resize(k);
+            int bit = dataType == DataType::INT4 ? 4 : 8;
+            for (int i = 0; i < k; i++) {
+                float minValue = ReadDiskMetaFloat(meta, metaOffset);
+                float second = ReadDiskMetaFloat(meta, metaOffset);
+                if (dataType == DataType::INT4_NOZERO) {
+                    weight.perChannelsConfigs[i] = LowBitConfig(minValue, minValue + 15 * second, 4, 1);
+                    weight.perChannelsConfigs[i].min = minValue;
+                    weight.perChannelsConfigs[i].scale = second;
+                } else {
+                    weight.perChannelsConfigs[i] = LowBitConfig(minValue, second, bit, 0);
+                }
+                weight.mins[i] = weight.perChannelsConfigs[i].min;
+                weight.scales[i] = weight.perChannelsConfigs[i].scale;
+                weight.zeros[i] = weight.perChannelsConfigs[i].zeroPoint;
+            }
+            payloadOffset = meta.size();
+        } else if (dataType == DataType::INT4_GROUP) {
+            size_t offset = sizeof(int) * 2;
+            weight.perChannelAxis = ReadDiskMetaInt(header, offset);
+            weight.group = ReadDiskMetaInt(header, offset);
+            weight.groupCnt = ReadDiskMetaInt(header, offset);
+            int k = weight.perChannelAxis == -1 ? 1 : weight.dims[weight.perChannelAxis];
+            std::vector<uint8_t> meta(sizeof(int) * 5 + (uint64_t)k * weight.group * 2 * sizeof(float));
+            ReadDiskTensorRange(tensor.fileName, (long long)tensor.data_offsets[0],
+                                meta.data(), meta.size());
+            size_t metaOffset = sizeof(int) * 5;
+            weight.mins.resize(k * weight.group);
+            weight.scales.resize(k * weight.group);
+            for (int i = 0; i < k * weight.group; i++) {
+                weight.mins[i] = ReadDiskMetaFloat(meta, metaOffset);
+                weight.scales[i] = ReadDiskMetaFloat(meta, metaOffset);
+            }
+            payloadOffset = meta.size();
+        } else {
+            ErrorInFastLLM("Disk MoE unsupported fastllm expert dtype: " + weight.name + "\n");
+        }
+
+        AssertInFastLLM(payloadOffset <= tensor.bytes,
+                        "Disk MoE fastllm payload offset is invalid: " + weight.name + "\n");
+        if (compactFastllmNVFP4) {
+            uint64_t weightBytes = GetNVFP4WeightBytes(weight.dims[0], weight.dims[1]);
+            uint64_t scaleBytes = GetNVFP4ScaleBytes(weight.dims[0], weight.dims[1], weight.blockK, weight.blockM);
+            AssertInFastLLM(payloadOffset + weightBytes + scaleBytes == tensor.bytes,
+                            "Disk MoE fastllm compact NVFP4 payload size mismatch: " + weight.name + "\n");
+            DiskWeightPart weightPart;
+            weightPart.fileName = tensor.fileName;
+            weightPart.fileOffset = (long long)tensor.data_offsets[0] + (long long)payloadOffset;
+            weightPart.bytes = weightBytes;
+            weightPart.sourceDataType = dataType;
+            weightPart.dims = weight.dims;
+            weight.diskWeightParts.push_back(weightPart);
+
+            DiskWeightPart scalePart;
+            scalePart.fileName = tensor.fileName;
+            scalePart.fileOffset = (long long)tensor.data_offsets[0] + (long long)payloadOffset + (long long)weightBytes;
+            scalePart.bytes = scaleBytes;
+            scalePart.sourceDataType = DataType::INT8;
+            scalePart.dims = {(int)scaleBytes};
+            scalePart.isScalePart = true;
+            weight.diskWeightParts.push_back(scalePart);
+            return;
+        }
+        DiskWeightPart part;
+        part.fileName = tensor.fileName;
+        part.fileOffset = (long long)tensor.data_offsets[0] + (long long)payloadOffset;
+        part.bytes = tensor.bytes - payloadOffset;
+        part.sourceDataType = dataType;
+        part.dims = weight.dims;
+        weight.diskWeightParts.push_back(part);
     }
 
     static void UpdateGGUFTensorShape(ggml_tensor *tensor, const std::vector<int> &dims) {
@@ -901,6 +1359,32 @@ namespace fastllm {
         return !inputs.empty();
     }
 
+    static bool IsCompactNVFP4Weight(const Data &data) {
+        return data.dataType == DataType::NVFP4 && data.scales.empty() &&
+               data.blockK > 0 && data.blockM > 0 && data.dims.size() == 2;
+    }
+
+    static void AppendCompactNVFP4Weight(Data &dst, const Data &src,
+                                         uint64_t &weightOffset, uint64_t &scaleOffset) {
+        AssertInFastLLM(IsCompactNVFP4Weight(dst) && IsCompactNVFP4Weight(src) &&
+                        dst.dims[1] == src.dims[1] &&
+                        dst.blockK == src.blockK && dst.blockM == src.blockM,
+                        "Compact NVFP4 merge metadata mismatch.");
+        AssertInFastLLM(src.dims[0] % src.blockK == 0,
+                        "Compact NVFP4 merge requires source rows aligned to blockK.");
+        uint64_t srcWeightBytes = GetNVFP4WeightBytes(src.dims[0], src.dims[1]);
+        uint64_t srcScaleBytes = GetNVFP4ScaleBytes(src.dims[0], src.dims[1], src.blockK, src.blockM);
+        uint64_t dstWeightBytes = GetNVFP4WeightBytes(dst.dims[0], dst.dims[1]);
+        uint64_t dstScaleBytes = GetNVFP4ScaleBytes(dst.dims[0], dst.dims[1], dst.blockK, dst.blockM);
+        AssertInFastLLM(weightOffset + srcWeightBytes <= dstWeightBytes &&
+                        scaleOffset + srcScaleBytes <= dstScaleBytes,
+                        "Compact NVFP4 merge payload overflow.");
+        memcpy(dst.cpuData + weightOffset, src.cpuData, srcWeightBytes);
+        memcpy(dst.cpuData + dstWeightBytes + scaleOffset, src.cpuData + srcWeightBytes, srcScaleBytes);
+        weightOffset += srcWeightBytes;
+        scaleOffset += srcScaleBytes;
+    }
+
     static void MergeDiskWeightMeta(const std::unordered_map<std::string, Data> &weights,
                                     const std::vector<std::string> &inputs,
                                     Data &mergeData) {
@@ -916,6 +1400,7 @@ namespace fastllm {
         mergeData.zeros.clear();
         mergeData.halfScales.clear();
         mergeData.perChannelsConfigs.clear();
+        uint64_t compactNVFP4ScaleOffset = 0;
         for (auto &input : inputs) {
             auto it = weights.find(input);
             if (it == weights.end()) {
@@ -927,9 +1412,24 @@ namespace fastllm {
             if (mergeData.blockM == -1) {
                 mergeData.blockM = it->second.blockM;
             }
-            mergeData.diskWeightParts.insert(mergeData.diskWeightParts.end(),
-                                             it->second.diskWeightParts.begin(),
-                                             it->second.diskWeightParts.end());
+            bool compactNVFP4 = it->second.dataType == DataType::NVFP4 &&
+                                it->second.scales.empty() &&
+                                it->second.blockK > 0 && it->second.blockM > 0 &&
+                                it->second.dims.size() == 2;
+            if (compactNVFP4 && inputs.size() > 1) {
+                AssertInFastLLM(it->second.dims[0] % it->second.blockK == 0,
+                                "Compact NVFP4 disk merge requires source rows aligned to blockK.");
+            }
+            for (auto part : it->second.diskWeightParts) {
+                if (compactNVFP4 && part.isScalePart) {
+                    part.scaleOffset += compactNVFP4ScaleOffset;
+                }
+                mergeData.diskWeightParts.push_back(part);
+            }
+            if (compactNVFP4) {
+                compactNVFP4ScaleOffset += GetNVFP4ScaleBytes(it->second.dims[0], it->second.dims[1],
+                                                              it->second.blockK, it->second.blockM);
+            }
             mergeData.scales.insert(mergeData.scales.end(),
                                     it->second.scales.begin(),
                                     it->second.scales.end());
@@ -1222,6 +1722,36 @@ namespace fastllm {
         }        
     }
 
+    static bool IsExportLinearAutoDataType(DataType dataType) {
+        return dataType == DATA_AUTO_LINEAR || dataType == DATA_AUTO_CONV;
+    }
+
+    static bool IsExportFp8DataType(DataType dataType) {
+        return dataType == DataType::FP8_E4M3 ||
+               dataType == DataType::FP8_E4M3_BLOCK_128 ||
+               dataType == DataType::FP8_E4M3_PERCHANNEL;
+    }
+
+    static void ResolveExportDataTypeForTensor(const SafeTensorItem &tensor, bool isPackedFp4,
+                                               DataType linearDataType, DataType oriDataType,
+                                               DataType &dataType) {
+        if (dataType >= DATA_AUTO_NONE) {
+            DataType autoType = dataType;
+            dataType = IsExportLinearAutoDataType(autoType) ? linearDataType : oriDataType;
+            if (isPackedFp4 && !IsExportLinearAutoDataType(autoType)) {
+                dataType = DataType::NVFP4;
+            }
+        }
+        if (isPackedFp4 && dataType >= DATA_AUTO_NONE) {
+            dataType = DataType::NVFP4;
+        }
+        if (isPackedFp4 && IsExportFp8DataType(dataType)) {
+            dataType = DataType::FLOAT16;
+        } else if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
+            dataType = DataType::FLOAT16;
+        }
+    }
+
     std::vector<std::string> GenerateGGUFFileList(const std::string& filename) {
         std::vector<std::string> fileList;
         
@@ -1422,11 +1952,6 @@ namespace fastllm {
 
         // 3.0 更新模型信息
         model->InitParams();
-        bool useDiskMoe = UseDiskMoeDevice();
-        if (useDiskMoe && model->moeLinears.size() > 0) {
-            printf("Use disk MoE weights.\n");
-            fflush(stdout);
-        }
 
         int cur = 0;
         long long totalBytes = 0;
@@ -1495,7 +2020,7 @@ if (false) {
                         auto &weightName = tensors[i];
                         if (readGGUFTaskDict.find(weightName) != readGGUFTaskDict.end()) {
                             auto *task = readGGUFTaskDict[weightName];
-                            if (IsDiskMoeWeight(model, weightName, useDiskMoe) &&
+                            if (IsDiskMoeWeight(model, weightName) &&
                                 task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
                                 SetDiskGGUFWeightMeta(*task->weight, task->tensor, task->fileName, task->offset);
                             } else {
@@ -1612,25 +2137,29 @@ if (false) {
                                         } else {
                                             mergeData.Allocate();
                                             uint64_t offset = 0;
+                                            uint64_t scaleOffset = 0;
+                                            bool compactNVFP4 = IsCompactNVFP4Weight(mergeData);
                                             for (auto input : it.inputs) {
                                                 mergeData.perChannelsConfigs = AppendVector(mergeData.perChannelsConfigs, model->weight[input].perChannelsConfigs);
                                                 mergeData.zeros = AppendVector(mergeData.zeros, model->weight[input].zeros);
                                                 mergeData.scales = AppendVector(mergeData.scales, model->weight[input].scales);
                                                 mergeData.mins = AppendVector(mergeData.mins, model->weight[input].mins);
                                                 mergeData.halfScales = AppendVector(mergeData.halfScales, model->weight[input].halfScales);
-                                                memcpy(mergeData.cpuData + offset, model->weight[input].cpuData, model->weight[input].GetBytes());
-                                                offset += model->weight[input].GetBytes();
+                                                if (compactNVFP4) {
+                                                    AppendCompactNVFP4Weight(mergeData, model->weight[input], offset, scaleOffset);
+                                                } else {
+                                                    memcpy(mergeData.cpuData + offset, model->weight[input].cpuData, model->weight[input].GetBytes());
+                                                    offset += model->weight[input].GetBytes();
+                                                }
                                             }
                                             mergeData.CalcWeightSum();
                                         }
 #if defined(USE_TFACC) || defined(USE_NUMA)
                                         try {
-                                            if (GetFastllmEnv().activateNuma) {
-                                            locker.lock();
-                                                if (model->specialWeights.find(mergeName) != model->specialWeights.end()) {
-                                                    mergeData.weightSum.resize(1);
-                                                    RegisterFastllmData(&mergeData, it.type);       
-                                                }
+                                            if (model->ShouldRegisterSpecialWeightForDeviceTypes(mergeName, {"numa", "tfacc"})) {
+                                                locker.lock();
+                                                mergeData.weightSum.resize(1);
+                                                RegisterFastllmData(&mergeData, it.type);
                                                 locker.unlock();
                                             }
                                         } catch (...) {
@@ -1638,15 +2167,14 @@ if (false) {
 #endif
 #if defined(USE_NUMAS)
                                         try {
-                                            if (GetFastllmEnv().activateNuma) {
-                                                if (model->specialWeights.find(mergeName) != model->specialWeights.end()) {
-                                                    mergeData.weightSum.resize(1);
-                                                    RegisterNumas(&mergeData, it.type);       
-                                                }
+                                            if (model->ShouldRegisterSpecialWeightForDeviceType(mergeName, "numa")) {
+                                                mergeData.weightSum.resize(1);
+                                                RegisterNumas(&mergeData, it.type);
                                             }
                                         } catch (...) {
                                         }
 #endif
+                                        model->MoveSpecialWeightToCudaIfNeeded(mergeName, mergeData);
                                     }
 
                                     for (auto input : it.inputs) {
@@ -1658,28 +2186,27 @@ if (false) {
                             locker.unlock();
 #if defined(USE_TFACC) || defined(USE_NUMA)
                             try {
-                                if (GetFastllmEnv().activateNuma) {
-                                    if (!needMerge && model->specialWeights.find(weightName) != model->specialWeights.end()) {
-                                        locker.lock();
-                                            model->weight.weight[weightName].weightSum.resize(1);
-                                            RegisterFastllmData(&model->weight.weight[weightName], model->specialWeights[weightName]);
-                                        locker.unlock();
-                                    }
+                                if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceTypes(weightName, {"numa", "tfacc"})) {
+                                    locker.lock();
+                                    model->weight.weight[weightName].weightSum.resize(1);
+                                    RegisterFastllmData(&model->weight.weight[weightName], model->specialWeights[weightName]);
+                                    locker.unlock();
                                 }
                             } catch (...) {
                             }
 #endif
 #if defined(USE_NUMAS)
                             try {
-                                if (GetFastllmEnv().activateNuma) {
-                                    if (!needMerge && model->specialWeights.find(weightName) != model->specialWeights.end()) {
-                                        model->weight.weight[weightName].weightSum.resize(1);
-                                        RegisterNumas(&model->weight.weight[weightName], model->specialWeights[weightName]);       
-                                    }
+                                if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "numa")) {
+                                    model->weight.weight[weightName].weightSum.resize(1);
+                                    RegisterNumas(&model->weight.weight[weightName], model->specialWeights[weightName]);
                                 }
                             } catch (...) {
                             }
 #endif
+                            if (!needMerge) {
+                                model->MoveSpecialWeightToCudaIfNeeded(weightName, model->weight.weight[weightName]);
+                            }
                         }
 
                         if (tensors.size() != 0) {
@@ -1862,36 +2389,10 @@ if (false) {
 
         // 4.1 读取权重
         auto tensors = safeTensors.GetSortedItemNames();
-        int debugLayerLimit = -1;
-        if (const char *env = std::getenv("FASTLLM_DEBUG_LAYERS")) {
-            debugLayerLimit = atoi(env);
-        }
-        if (debugLayerLimit > 0) {
-            auto temp = tensors;
-            tensors.clear();
-            std::string prefix = "layers.";
-            for (auto &tensorName : temp) {
-                if (StartWith(tensorName, prefix)) {
-                    int id = 0;
-                    for (int i = prefix.size(); i < (int)tensorName.size() && tensorName[i] >= '0' && tensorName[i] <= '9'; i++) {
-                        id = id * 10 + tensorName[i] - '0';
-                    }
-                    if (id >= debugLayerLimit) {
-                        continue;
-                    }
-                }
-                tensors.push_back(tensorName);
-            }
-        }
         
         // tensorMap[name]代表本名为name的tensor，创建后的名字以及类型
         // 有些tensor被共享，可能需要创建多次
         auto tensorMap = model->GetTensorMap(tensors);
-        bool useDiskMoe = UseDiskMoeDevice();
-        if (useDiskMoe && model->moeLinears.size() > 0) {
-            printf("Use disk MoE weights.\n");
-            fflush(stdout);
-        }
 
         // 如果有需要，为moe设置特定的量化参数
         if (model->moeLinears.size() > 0 && useMoeDataType) {
@@ -1944,9 +2445,7 @@ if (false) {
                     if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
                         dataType = DataType::FLOAT16;
                     }
-                    if (IsPackedFP4Tensor(safeTensors, tensorName)) {
-                        dataType = DataType::NVFP4;
-                    }
+                    ResolvePackedFP4DataType(safeTensors, tensorName, dataType);
                 }
 
                 if (dataType >= DATA_AUTO_NONE) {
@@ -1957,13 +2456,9 @@ if (false) {
                     if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
                         dataType = DataType::FLOAT16;
                     }
-                    if (IsPackedFP4Tensor(safeTensors, tensorName)) {
-                        dataType = DataType::NVFP4;
-                    }
+                    ResolvePackedFP4DataType(safeTensors, tensorName, dataType);
                 }
-                if (IsPackedFP4Tensor(safeTensors, tensorName)) {
-                    dataType = DataType::NVFP4;
-                }
+                ResolvePackedFP4DataType(safeTensors, tensorName, dataType);
                 if (tensor.dtype == "I64") {
                     dataType = DataType::INT32PARAM;
                 }
@@ -2060,9 +2555,7 @@ if (false) {
                             if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
                                 dataType = DataType::FLOAT16;
                             }
-                            if (IsPackedFP4Tensor(safeTensors, tensorName)) {
-                                dataType = DataType::NVFP4;
-                            }
+                            ResolvePackedFP4DataType(safeTensors, tensorName, dataType);
                             if (tensor.dtype == "I64") {
                                 dataType = DataType::INT32PARAM;
                                 oriDataType = DataType::INT32PARAM;
@@ -2089,8 +2582,9 @@ if (false) {
                                 oriDataType = DataType::FP8_E4M3;
                                 scaleTensorName = FindSafeTensorScaleTensorName(safeTensors, tensorName);
                             }
-                            if (IsPackedFP4Tensor(safeTensors, tensorName)) {
-                                oriDataType = DataType::NVFP4;
+                            DataType packedFp4DataType;
+                            if (TryGetPackedFP4DataType(safeTensors, tensorName, packedFp4DataType)) {
+                                oriDataType = packedFp4DataType;
                                 scaleTensorName = FindSafeTensorScaleTensorName(safeTensors, tensorName);
                             }
 
@@ -2107,37 +2601,60 @@ if (false) {
                                 }
                             }
 
-                            bool diskLazyWeight = IsDiskMoeWeight(model, weightName, useDiskMoe);
+                            bool diskLazyWeight = IsDiskMoeWeight(model, weightName);
                             if (diskLazyWeight) {
-                                if (isAwqModel || tensor.dtype == "fastllm" ||
-                                    loraDicts.find(weightName) != loraDicts.end()) {
-                                    ErrorInFastLLM("Disk MoE does not support scaled/AWQ/fastllm/lora expert weight yet: " + weightName + "\n");
+                                if (isAwqModel || loraDicts.find(weightName) != loraDicts.end()) {
+                                    ErrorInFastLLM("Disk MoE does not support AWQ/lora expert weight yet: " + weightName + "\n");
                                 }
-                                SafeTensorItem *scaleTensor = nullptr;
-                                DataType diskDataType = dataType;
-                                if (scaleTensorName != "") {
-                                    if (tensor.dtype != "F8_E4M3") {
-                                        ErrorInFastLLM("Disk MoE only supports scaled safetensors for FP8 expert weight: " + weightName + "\n");
+                                if (tensor.dtype == "fastllm") {
+                                    SetDiskFastllmWeightMeta(model->weight[weightName], tensor);
+                                } else {
+                                    SafeTensorItem *scaleTensor = nullptr;
+                                    DataType diskDataType = dataType;
+                                    if (scaleTensorName != "") {
+                                        if (tensor.dtype == "F8_E4M3") {
+                                            diskDataType = DataType::FP8_E4M3;
+                                        } else if (TryGetPackedFP4DataType(safeTensors, tensorName, packedFp4DataType)) {
+                                            diskDataType = packedFp4DataType;
+                                        } else {
+                                            ErrorInFastLLM("Disk MoE only supports scaled safetensors for FP8/NVFP4 expert weight: " + weightName + "\n");
+                                        }
+                                        scaleTensor = &safeTensors.itmeDict[scaleTensorName];
+                                        AssertInFastLLM(scaleTensor->dtype == "F32" || scaleTensor->dtype == "BF16" ||
+                                                        scaleTensor->dtype == "F8_E8M0" || scaleTensor->dtype == "F8_E4M3",
+                                                        "Tensor scale error: scale's dtype should be F32, BF16, F8_E8M0 or F8_E4M3.");
+                                        if (!((diskDataType == DataType::NVFP4 && scaleTensor->dtype == "F8_E8M0") ||
+                                              (diskDataType == DataType::NVFP4_BLOCK_16 && scaleTensor->dtype == "F8_E4M3"))) {
+                                            scaleTensor->CreateBuffer(DataType::FLOAT32);
+                                        }
                                     }
-                                    diskDataType = DataType::FP8_E4M3;
-                                    scaleTensor = &safeTensors.itmeDict[scaleTensorName];
-                                    AssertInFastLLM(scaleTensor->dtype == "F32" || scaleTensor->dtype == "BF16" || scaleTensor->dtype == "F8_E8M0",
-                                                    "Tensor scale error: scale's dtype should be F32, BF16 or F8_E8M0.");
-                                    scaleTensor->CreateBuffer(DataType::FLOAT32);
-                                }
-                                SetDiskWeightMeta(model->weight[weightName], tensor, diskDataType, scaleTensor);
-                                if (scaleTensor != nullptr) {
-                                    scaleTensor->ClearBuffer();
+                                    SetDiskWeightMeta(model->weight[weightName], tensor, diskDataType, scaleTensor);
+                                    if (scaleTensor != nullptr) {
+                                        scaleTensor->ClearBuffer();
+                                    }
                                 }
                             } else {
                                 if (scaleTensorName == "") {
                                     tensor.CreateBuffer(oriDataType);
                                 } else if(!isAwqModel) {
                                     auto &scaleTensor = safeTensors.itmeDict[scaleTensorName];
-                                    AssertInFastLLM(scaleTensor.dtype == "F32" || scaleTensor.dtype == "BF16" || scaleTensor.dtype == "F8_E8M0"
-                                        , "Tensor scale error: scale's dtype should be F32, BF16 or F8_E8M0.");
-                                    scaleTensor.CreateBuffer(DataType::FLOAT32);
-                                    tensor.CreateBufferWithScale(oriDataType, scaleTensor);
+                                    AssertInFastLLM(scaleTensor.dtype == "F32" || scaleTensor.dtype == "BF16" ||
+                                                    scaleTensor.dtype == "F8_E8M0" || scaleTensor.dtype == "F8_E4M3"
+                                        , "Tensor scale error: scale's dtype should be F32, BF16, F8_E8M0 or F8_E4M3.");
+                                    bool keepScalePacked = (oriDataType == DataType::NVFP4 && scaleTensor.dtype == "F8_E8M0") ||
+                                                           (oriDataType == DataType::NVFP4_BLOCK_16 && scaleTensor.dtype == "F8_E4M3");
+                                    if (!keepScalePacked) {
+                                        scaleTensor.CreateBuffer(DataType::FLOAT32);
+                                    }
+                                    SafeTensorItem *scale2Tensor = nullptr;
+                                    std::string scale2TensorName = FindSafeTensorScale2TensorName(safeTensors, tensorName);
+                                    if (oriDataType == DataType::NVFP4_BLOCK_16 && scale2TensorName != "") {
+                                        scale2Tensor = &safeTensors.itmeDict[scale2TensorName];
+                                    }
+                                    tensor.CreateBufferWithScale(oriDataType, scaleTensor, scale2Tensor);
+                                    if (scale2Tensor != nullptr) {
+                                        scale2Tensor->ClearBuffer();
+                                    }
                                 } else {
                                     auto &scaleTensor = safeTensors.itmeDict[scaleTensorName];
                                     auto &qzeroTensor = safeTensors.itmeDict[qzeroTensorName];
@@ -2320,25 +2837,29 @@ if (false) {
                                         } else {
                                             mergeData.Allocate();
                                             uint64_t offset = 0;
+                                            uint64_t scaleOffset = 0;
+                                            bool compactNVFP4 = IsCompactNVFP4Weight(mergeData);
                                             for (auto input : it.inputs) {
                                                 mergeData.perChannelsConfigs = AppendVector(mergeData.perChannelsConfigs, model->weight[input].perChannelsConfigs);
                                                 mergeData.zeros = AppendVector(mergeData.zeros, model->weight[input].zeros);
                                                 mergeData.scales = AppendVector(mergeData.scales, model->weight[input].scales);
                                                 mergeData.mins = AppendVector(mergeData.mins, model->weight[input].mins);
                                                 mergeData.halfScales = AppendVector(mergeData.halfScales, model->weight[input].halfScales);
-                                                memcpy(mergeData.cpuData + offset, model->weight[input].cpuData, model->weight[input].GetBytes());
-                                                offset += model->weight[input].GetBytes();
+                                                if (compactNVFP4) {
+                                                    AppendCompactNVFP4Weight(mergeData, model->weight[input], offset, scaleOffset);
+                                                } else {
+                                                    memcpy(mergeData.cpuData + offset, model->weight[input].cpuData, model->weight[input].GetBytes());
+                                                    offset += model->weight[input].GetBytes();
+                                                }
                                             }
 
                                             mergeData.CalcWeightSum();
 #if defined(USE_TFACC) || defined(USE_NUMA)
                                             try {
-                                                if (GetFastllmEnv().activateNuma) {
+                                                if (model->ShouldRegisterSpecialWeightForDeviceTypes(mergeName, {"numa", "tfacc"})) {
                                                     locker.lock();
-                                                    if (model->specialWeights.find(mergeName) != model->specialWeights.end()) {
-                                                        mergeData.weightSum.resize(1);
-                                                        RegisterFastllmData(&mergeData, it.type);       
-                                                    }
+                                                    mergeData.weightSum.resize(1);
+                                                    RegisterFastllmData(&mergeData, it.type);
                                                     locker.unlock();
                                                 }
                                             } catch (...) {
@@ -2346,15 +2867,14 @@ if (false) {
 #endif
 #if defined(USE_NUMAS)
                                             try {
-                                                if (GetFastllmEnv().activateNuma) {
-                                                    if (model->specialWeights.find(mergeName) != model->specialWeights.end()) {
-                                                        mergeData.weightSum.resize(1);
-                                                        RegisterNumas(&mergeData, it.type);       
-                                                    }
+                                                if (model->ShouldRegisterSpecialWeightForDeviceType(mergeName, "numa")) {
+                                                    mergeData.weightSum.resize(1);
+                                                    RegisterNumas(&mergeData, it.type);
                                                 }
                                             } catch (...) {
                                             }
 #endif
+                                            model->MoveSpecialWeightToCudaIfNeeded(mergeName, mergeData);
                                         }
                                     }
 
@@ -2367,28 +2887,27 @@ if (false) {
                             locker.unlock();
 #if defined(USE_TFACC) || defined(USE_NUMA)
                             try {
-                                if (GetFastllmEnv().activateNuma) {
-                                    if (!needMerge && model->specialWeights.find(weightName) != model->specialWeights.end()) {
-                                        locker.lock();
-                                            model->weight.weight[weightName].weightSum.resize(1);
-                                            RegisterFastllmData(&model->weight.weight[weightName], model->specialWeights[weightName]);
-                                        locker.unlock();
-                                    }
+                                if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceTypes(weightName, {"numa", "tfacc"})) {
+                                    locker.lock();
+                                    model->weight.weight[weightName].weightSum.resize(1);
+                                    RegisterFastllmData(&model->weight.weight[weightName], model->specialWeights[weightName]);
+                                    locker.unlock();
                                 }
                             } catch (...) {
                             }
 #endif
 #if defined(USE_NUMAS)
                             try {
-                                if (GetFastllmEnv().activateNuma) {
-                                    if (!needMerge && model->specialWeights.find(weightName) != model->specialWeights.end()) {
-                                        model->weight.weight[weightName].weightSum.resize(1);
-                                        RegisterNumas(&model->weight.weight[weightName], model->specialWeights[weightName]);       
-                                    }
+                                if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "numa")) {
+                                    model->weight.weight[weightName].weightSum.resize(1);
+                                    RegisterNumas(&model->weight.weight[weightName], model->specialWeights[weightName]);
                                 }
                             } catch (...) {
                             }
 #endif
+                            if (!needMerge) {
+                                model->MoveSpecialWeightToCudaIfNeeded(weightName, model->weight.weight[weightName]);
+                            }
                         }
 
                         locker.lock();
@@ -2573,36 +3092,14 @@ if (false) {
                 auto oriDataType = DataType::FLOAT32;
                 auto dataType = tensorMap[tensor.tensorName][0].second;
                 auto weightName = tensor.tensorName;
+                bool isPackedFp4 = IsPackedFP4Tensor(safeTensors, tensor.tensorName);
                 int ggmlType = -1;
 
                 if ((dataType == DATA_AUTO_LINEAR || dataType == DATA_AUTO_CONV) && dtypeRules.size() > 0) {
                     int groupCnt = -1;
                     ParseDataType(weightName, dtypeRules, dataType, groupCnt, ggmlType);
-
-                    // 如果原始权重不是FP8_E4M3格式，目前不做转换
-                    if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
-                        dataType = DataType::FLOAT16;
-                    }
-                    if (IsPackedFP4Tensor(safeTensors, tensor.tensorName)) {
-                        dataType = DataType::NVFP4;
-                    }
                 }
-
-                if (dataType >= DATA_AUTO_NONE) {
-                    // AUTO类型
-                    dataType = (dataType == DATA_AUTO_LINEAR || dataType == DATA_AUTO_CONV) ? linearDataType : oriDataType;
-
-                    // 如果原始权重不是FP8_E4M3格式，目前不做转换
-                    if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
-                        dataType = DataType::FLOAT16;
-                    }
-                    if (IsPackedFP4Tensor(safeTensors, tensor.tensorName)) {
-                        dataType = DataType::NVFP4;
-                    }
-                }
-                if (IsPackedFP4Tensor(safeTensors, tensor.tensorName)) {
-                    dataType = DataType::NVFP4;
-                }
+                ResolveExportDataTypeForTensor(tensor, isPackedFp4, linearDataType, oriDataType, dataType);
                 if (tensor.dtype == "I64") {
                     dataType = DataType::INT32PARAM;
                 }
@@ -2610,10 +3107,14 @@ if (false) {
                     std::vector <int> realShape = tensor.intShape;
                     std::swap(realShape[0], realShape[1]);
                     weights[weightName] = Data(dataType, realShape);
-                } else if (IsPackedFP4Tensor(safeTensors, tensor.tensorName)) {
+                } else if (isPackedFp4) {
                     std::vector<int> realShape = tensor.intShape;
                     realShape[1] *= 2;
-                    weights[weightName] = Data(dataType, realShape);
+                    if (dataType == DATA_GGUF_FORMAT) {
+                        weights[weightName] = Data(dataType, ggmlType, realShape);
+                    } else {
+                        weights[weightName] = Data(dataType, realShape);
+                    }
                 } else {
                     if (dataType == DATA_GGUF_FORMAT) {
                         weights[weightName] = Data(dataType, ggmlType, tensor.intShape);    
@@ -2644,6 +3145,7 @@ if (false) {
                             auto oriDataType = DataType::FLOAT32;
                             int ggmlType = -1;
                             int curGroupCnt = model->moeLinears.find(weightName) != model->moeLinears.end() ? moeGroupCnt : groupCnt;
+                            bool isPackedFp4 = IsPackedFP4Tensor(safeTensors, tensor.tensorName);
                             if ((dataType == DATA_AUTO_LINEAR || dataType == DATA_AUTO_CONV) && dtypeRules.size() > 0) {
                                 ParseDataType(weightName, dtypeRules, dataType, curGroupCnt, ggmlType);
                                 if (dataType == DATA_GGUF_FORMAT) {
@@ -2657,16 +3159,7 @@ if (false) {
                                 }
                             }
 
-                            if (dataType >= DATA_AUTO_NONE) {
-                                // AUTO类型
-                                dataType = (dataType == DATA_AUTO_LINEAR || dataType == DATA_AUTO_CONV) ? linearDataType : oriDataType;
-                            }
-                            if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
-                                dataType = DataType::FLOAT16;
-                            }
-                            if (IsPackedFP4Tensor(safeTensors, tensor.tensorName)) {
-                                dataType = DataType::NVFP4;
-                            }
+                            ResolveExportDataTypeForTensor(tensor, isPackedFp4, linearDataType, oriDataType, dataType);
                             if (tensor.dtype == "I64") {
                                 dataType = DataType::INT32PARAM;
                                 oriDataType = DataType::INT32PARAM;
@@ -2689,8 +3182,8 @@ if (false) {
                                 oriDataType = DataType::FP8_E4M3;
                                 scaleTensorName = FindSafeTensorScaleTensorName(safeTensors, tensor.tensorName);
                             }
-                            if (IsPackedFP4Tensor(safeTensors, tensor.tensorName)) {
-                                oriDataType = DataType::NVFP4;
+                            if (isPackedFp4) {
+                                oriDataType = dataType == DataType::NVFP4 ? DataType::NVFP4 : DataType::FLOAT32;
                                 scaleTensorName = FindSafeTensorScaleTensorName(safeTensors, tensor.tensorName);
                             }
 
@@ -2700,7 +3193,9 @@ if (false) {
                                 auto &scaleTensor = safeTensors.itmeDict[scaleTensorName];
                                 AssertInFastLLM(scaleTensor.dtype == "F32" || scaleTensor.dtype == "BF16" || scaleTensor.dtype == "F8_E8M0"
                                     , "Tensor scale error: scale's dtype should be F32, BF16 or F8_E8M0.");
-                                scaleTensor.CreateBuffer(DataType::FLOAT32);
+                                if (!(oriDataType == DataType::NVFP4 && scaleTensor.dtype == "F8_E8M0")) {
+                                    scaleTensor.CreateBuffer(DataType::FLOAT32);
+                                }
                                 tensor.CreateBufferWithScale(oriDataType, scaleTensor);
                             }
 

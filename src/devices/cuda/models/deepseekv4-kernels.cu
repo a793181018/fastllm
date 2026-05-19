@@ -9,8 +9,10 @@
 
 namespace {
 
-constexpr int kDeepSeekV4SparseDecodeMaxKeys = 256 * 1024;
-constexpr int kDeepSeekV4SparsePrefillMaxKeys = 256 * 1024;
+constexpr int kDeepSeekV4Sparse1MCompressedKeys = 256 * 1024;
+constexpr int kDeepSeekV4SparseMaxKeys = kDeepSeekV4Sparse1MCompressedKeys + 64 * 1024;
+constexpr int kDeepSeekV4SparseDecodeMaxKeys = kDeepSeekV4SparseMaxKeys;
+constexpr int kDeepSeekV4SparsePrefillMaxKeys = kDeepSeekV4SparseMaxKeys;
 constexpr size_t kDeepSeekV4SparsePrefillDefaultTempBytes = 256ULL * 1024ULL * 1024ULL;
 
 size_t DeepSeekV4SparsePrefillTempBytesLimit() {
@@ -367,35 +369,6 @@ __device__ __forceinline__ float DeepSeekV4InvFreq(int idx, int ropeDim, float b
     return inv;
 }
 
-template <typename InT, typename OutT>
-__global__ void DeepSeekV4RMSNormKernel(const InT *input, const float *weight, OutT *output,
-                                        int rows, int dim, float eps) {
-    int row = blockIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    extern __shared__ float red[];
-    const InT *src = input + (uint64_t)row * dim;
-    OutT *dst = output + (uint64_t)row * dim;
-    float ss = 0.0f;
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        float v = Dsv4ToFloat(src[d]);
-        ss += v * v;
-    }
-    red[threadIdx.x] = ss;
-    __syncthreads();
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            red[threadIdx.x] += red[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    float scale = rsqrtf(red[0] / dim + eps);
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        dst[d] = Dsv4FromFloat<OutT>(Dsv4ToFloat(src[d]) * scale * weight[d]);
-    }
-}
-
 template <typename T>
 __global__ void DeepSeekV4ScaleQRotaryKernel(T *q, int rows, int seqlen, int heads, int dim,
                                              int ropeDim, float ropeBase, int startPos,
@@ -577,17 +550,138 @@ __global__ void DeepSeekV4RotaryQuantBlockKernel(T *x, int rows, int seqlen, int
 
 template <typename T>
 __global__ void DeepSeekV4UpdateWindowKVCacheKernel(const T *kv, float *windowKV,
-                                                    int bsz, int headDim, int startPos,
+                                                    int bsz, int seqlen, int headDim, int startPos,
                                                     int windowSize) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = bsz * headDim;
+    int total = bsz * seqlen * headDim;
     if (idx >= total) {
         return;
     }
-    int b = idx / headDim;
     int d = idx % headDim;
-    windowKV[((uint64_t)b * windowSize + (startPos % windowSize)) * headDim + d] =
-        Dsv4ToFloat(kv[(uint64_t)b * headDim + d]);
+    int tmp = idx / headDim;
+    int s = tmp % seqlen;
+    int b = tmp / seqlen;
+    windowKV[((uint64_t)b * windowSize + ((startPos + s) % windowSize)) * headDim + d] =
+        Dsv4ToFloat(kv[((uint64_t)b * seqlen + s) * headDim + d]);
+}
+
+template <typename T>
+__global__ void DeepSeekV4StoreWindowKVCacheKernel(const T *kv, float *windowKV,
+                                                   int bsz, int seqlen, int headDim,
+                                                   int startPos, int windowSize) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = bsz * windowSize * headDim;
+    if (idx >= total) {
+        return;
+    }
+    int d = idx % headDim;
+    int slot = (idx / headDim) % windowSize;
+    int b = idx / (windowSize * headDim);
+    int srcToken = -1;
+    if (startPos == 0) {
+        if (seqlen <= windowSize) {
+            srcToken = slot < seqlen ? slot : -1;
+        } else {
+            int cutoff = seqlen % windowSize;
+            srcToken = seqlen - windowSize + ((slot - cutoff + windowSize) % windowSize);
+        }
+    } else {
+        srcToken = slot == (startPos % windowSize) ? 0 : -1;
+    }
+    windowKV[((uint64_t)b * windowSize + slot) * headDim + d] =
+        srcToken >= 0 ? Dsv4ToFloat(kv[((uint64_t)b * seqlen + srcToken) * headDim + d]) : 0.0f;
+}
+
+__global__ void DeepSeekV4BuildWindowKVPrefixKernel(const float *windowKV, float *output,
+                                                    int bsz, int prefixLen, int headDim,
+                                                    int startPos, int windowSize) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = bsz * prefixLen * headDim;
+    if (idx >= total) {
+        return;
+    }
+    int d = idx % headDim;
+    int tmp = idx / headDim;
+    int s = tmp % prefixLen;
+    int b = tmp / prefixLen;
+    int firstPos = startPos - prefixLen;
+    int srcSlot = (firstPos + s) % windowSize;
+    output[((uint64_t)b * prefixLen + s) * headDim + d] =
+        windowKV[((uint64_t)b * windowSize + srcSlot) * headDim + d];
+}
+
+template <typename T>
+__global__ void DeepSeekV4BuildCompressedKVKernel(const T *kv, const T *score, const float *ape,
+                                                  float *compressed, int bsz, int rawTokenBase,
+                                                  int rawLen, int blockStart, int blockCount,
+                                                  int compressRatio, int headDim, int wideDim,
+                                                  bool overlap) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)bsz * blockCount * headDim;
+    if (idx >= total) {
+        return;
+    }
+    int d = (int)(idx % headDim);
+    uint64_t tmp = idx / headDim;
+    int localBlock = (int)(tmp % blockCount);
+    int b = (int)(tmp / blockCount);
+    int block = blockStart + localBlock;
+    float mx = -1.0e30f;
+    if (overlap) {
+        if (block > 0) {
+            for (int r = 0; r < compressRatio; r++) {
+                int tok = (block - 1) * compressRatio + r;
+                int localToken = tok - rawTokenBase;
+                uint64_t off = ((uint64_t)b * rawLen + localToken) * wideDim + d;
+                mx = fmaxf(mx, Dsv4ToFloat(score[off]) + ape[(uint64_t)r * wideDim + d]);
+            }
+        }
+        for (int r = 0; r < compressRatio; r++) {
+            int tok = block * compressRatio + r;
+            int localToken = tok - rawTokenBase;
+            uint64_t off = ((uint64_t)b * rawLen + localToken) * wideDim + headDim + d;
+            mx = fmaxf(mx, Dsv4ToFloat(score[off]) + ape[(uint64_t)r * wideDim + headDim + d]);
+        }
+    } else {
+        for (int r = 0; r < compressRatio; r++) {
+            int tok = block * compressRatio + r;
+            int localToken = tok - rawTokenBase;
+            uint64_t off = ((uint64_t)b * rawLen + localToken) * wideDim + d;
+            mx = fmaxf(mx, Dsv4ToFloat(score[off]) + ape[(uint64_t)r * wideDim + d]);
+        }
+    }
+
+    float sum = 0.0f, value = 0.0f;
+    if (overlap) {
+        if (block > 0) {
+            for (int r = 0; r < compressRatio; r++) {
+                int tok = (block - 1) * compressRatio + r;
+                int localToken = tok - rawTokenBase;
+                uint64_t off = ((uint64_t)b * rawLen + localToken) * wideDim + d;
+                float e = expf(Dsv4ToFloat(score[off]) + ape[(uint64_t)r * wideDim + d] - mx);
+                sum += e;
+                value += e * Dsv4ToFloat(kv[off]);
+            }
+        }
+        for (int r = 0; r < compressRatio; r++) {
+            int tok = block * compressRatio + r;
+            int localToken = tok - rawTokenBase;
+            uint64_t off = ((uint64_t)b * rawLen + localToken) * wideDim + headDim + d;
+            float e = expf(Dsv4ToFloat(score[off]) + ape[(uint64_t)r * wideDim + headDim + d] - mx);
+            sum += e;
+            value += e * Dsv4ToFloat(kv[off]);
+        }
+    } else {
+        for (int r = 0; r < compressRatio; r++) {
+            int tok = block * compressRatio + r;
+            int localToken = tok - rawTokenBase;
+            uint64_t off = ((uint64_t)b * rawLen + localToken) * wideDim + d;
+            float e = expf(Dsv4ToFloat(score[off]) + ape[(uint64_t)r * wideDim + d] - mx);
+            sum += e;
+            value += e * Dsv4ToFloat(kv[off]);
+        }
+    }
+    compressed[((uint64_t)b * blockCount + localBlock) * headDim + d] = value / fmaxf(sum, 1e-30f);
 }
 
 __device__ __forceinline__ float DeepSeekV4Sigmoid(float x) {
@@ -788,6 +882,33 @@ __global__ void DeepSeekV4HcPreDotsBlockKernel(const XT *x, const WT *w, float *
     }
     if (threadIdx.x == 0) {
         dots[((uint64_t)t * dotsStride + m) * dotParts + part] = red[0];
+    }
+}
+
+template <typename XT>
+__global__ void DeepSeekV4HcPreSqSumKernel(const XT *x, float *dots,
+                                           int tokens, int flatDim, int dotsStride) {
+    extern __shared__ float red[];
+    int t = blockIdx.x;
+    if (t >= tokens) {
+        return;
+    }
+    const XT *xrow = x + (uint64_t)t * flatDim;
+    float partial = 0.0f;
+    for (int k = threadIdx.x; k < flatDim; k += blockDim.x) {
+        float v = Dsv4ToFloat(xrow[k]);
+        partial += v * v;
+    }
+    red[threadIdx.x] = partial;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            red[threadIdx.x] += red[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        dots[(uint64_t)t * dotsStride + (dotsStride - 1)] = red[0];
     }
 }
 
@@ -1334,6 +1455,112 @@ __global__ void DeepSeekV4SparseAttentionDecodeCachedOnlineKernel(const QT *q, c
     }
 }
 
+template <typename QT, typename CT>
+__global__ void DeepSeekV4SparseAttentionDecodeCachedBatchOnlineKernel(
+        const void * const *qPtrs, const float * const *windowPtrs,
+        const void * const *compressedPtrs, const float *sink,
+        const int *startPositions, const int *compressedCounts,
+        float *output, int batch, int heads, int dim, int windowSize,
+        float softmaxScale) {
+    constexpr int kMaxDimsPerThread = 4;
+    __shared__ float red[256];
+    __shared__ float mxShared;
+    __shared__ float denomShared;
+    __shared__ float alphaShared;
+    __shared__ float betaShared;
+
+    int bh = blockIdx.x;
+    int b = bh / heads;
+    int h = bh % heads;
+    if (b >= batch) {
+        return;
+    }
+
+    const QT *qBase = reinterpret_cast<const QT *>(qPtrs[b]);
+    const float *windowKV = windowPtrs[b];
+    const CT *compressedKV = reinterpret_cast<const CT *>(compressedPtrs[b]);
+    int startPos = startPositions[b];
+    int compressedCount = compressedCounts[b];
+    int liveWindow = startPos >= windowSize - 1 ? windowSize : (startPos + 1);
+    int idxCount = liveWindow + compressedCount;
+    if (qBase == nullptr || windowKV == nullptr || startPos < 0 ||
+        idxCount <= 0 || idxCount > kDeepSeekV4SparseDecodeMaxKeys ||
+        dim > blockDim.x * kMaxDimsPerThread ||
+        (compressedCount > 0 && compressedKV == nullptr)) {
+        return;
+    }
+
+    int pos = startPos % windowSize;
+    const QT *qrow = qBase + (uint64_t)h * dim;
+    float *orow = output + (uint64_t)bh * dim;
+
+    int localDims = 0;
+    int localOffsets[kMaxDimsPerThread];
+    float localAcc[kMaxDimsPerThread];
+    float localKV[kMaxDimsPerThread];
+    for (int d = threadIdx.x; d < dim && localDims < kMaxDimsPerThread; d += blockDim.x) {
+        localOffsets[localDims] = d;
+        localAcc[localDims] = 0.0f;
+        localKV[localDims] = 0.0f;
+        localDims++;
+    }
+
+    if (threadIdx.x == 0) {
+        mxShared = -INFINITY;
+        denomShared = 0.0f;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < idxCount; k++) {
+        int idx = k < liveWindow
+                      ? ((startPos >= windowSize - 1) ? ((pos + 1 + k) % windowSize) : k)
+                      : (windowSize + (k - liveWindow));
+
+        float partial = 0.0f;
+        for (int i = 0; i < localDims; i++) {
+            int d = localOffsets[i];
+            float kv;
+            if (idx < windowSize) {
+                kv = windowKV[(uint64_t)idx * dim + d];
+            } else {
+                kv = Dsv4ToFloat(compressedKV[((uint64_t)(idx - windowSize)) * dim + d]);
+            }
+            localKV[i] = kv;
+            partial += Dsv4ToFloat(qrow[d]) * kv;
+        }
+
+        red[threadIdx.x] = partial;
+        __syncthreads();
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) {
+                red[threadIdx.x] += red[threadIdx.x + stride];
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            float score = red[0] * softmaxScale;
+            float oldMx = mxShared;
+            float newMx = fmaxf(oldMx, score);
+            float alpha = isfinite(oldMx) ? expf(oldMx - newMx) : 0.0f;
+            float beta = expf(score - newMx);
+            mxShared = newMx;
+            denomShared = denomShared * alpha + beta;
+            alphaShared = alpha;
+            betaShared = beta;
+        }
+        __syncthreads();
+        for (int i = 0; i < localDims; i++) {
+            localAcc[i] = localAcc[i] * alphaShared + betaShared * localKV[i];
+        }
+    }
+
+    float finalDenom = denomShared + expf(sink[h] - mxShared);
+    finalDenom = fmaxf(finalDenom, 1e-30f);
+    for (int i = 0; i < localDims; i++) {
+        orow[localOffsets[i]] = localAcc[i] / finalDenom;
+    }
+}
+
 template <typename QT>
 __global__ void DeepSeekV4SparseDecodeConvertQKernel(const QT *q, float *qFloat, uint64_t total) {
     uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1367,6 +1594,23 @@ __global__ void DeepSeekV4SparseDecodeGatherKVKernel(const float *windowKV, cons
         kv = Dsv4ToFloat(compressedKV[((uint64_t)b * compressedCount + ck) * dim + d]);
     }
     kvFloat[((uint64_t)b * keyCount + k) * dim + d] = kv;
+}
+
+template <typename KT>
+__global__ void DeepSeekV4SparsePrefillCastCompressedKVKernel(const KT *kv, float *kvFloat,
+                                                              int bsz, int kvLen, int compressedStart,
+                                                              int compressedCount, int dim) {
+    uint64_t total = (uint64_t)bsz * compressedCount * dim;
+    uint64_t linear = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (linear >= total) {
+        return;
+    }
+    int d = (int)(linear % dim);
+    uint64_t tmp = linear / dim;
+    int k = (int)(tmp % compressedCount);
+    int b = (int)(tmp / compressedCount);
+    kvFloat[((uint64_t)b * compressedCount + k) * dim + d] =
+        Dsv4ToFloat(kv[((uint64_t)b * kvLen + compressedStart + k) * dim + d]);
 }
 
 __global__ void DeepSeekV4SparseDecodeSoftmaxSinkKernel(float *scores, const float *sink,
@@ -1616,7 +1860,9 @@ __global__ void DeepSeekV4SparseAttentionPrefillCublasCompressedKernel(
 }
 
 __global__ void DeepSeekV4SparsePrefillCublasLocalSoftmaxKernel(
-        float *localScores, float *compressedScores, const float *sink,
+        float *localScores, float *compressedScores,
+        __nv_bfloat16 *localScoresBf16, __nv_bfloat16 *compressedScoresBf16,
+        const float *sink,
         int bsz, int seqlen, int heads, int rawStart, int rawKeyCount,
         int compressedCount, int windowSize, int compressRatio, int startPos,
         int prefixLen, int kvLen, int rowOffset, int rows) {
@@ -1646,6 +1892,10 @@ __global__ void DeepSeekV4SparsePrefillCublasLocalSoftmaxKernel(
 
     float *lrow = localScores + (uint64_t)localRow * rawKeyCount;
     float *crow = compressedScores == nullptr ? nullptr : compressedScores + (uint64_t)localRow * compressedCount;
+    __nv_bfloat16 *lbrow = localScoresBf16 == nullptr ? nullptr :
+        localScoresBf16 + (uint64_t)localRow * rawKeyCount;
+    __nv_bfloat16 *cbrow = compressedScoresBf16 == nullptr ? nullptr :
+        compressedScoresBf16 + (uint64_t)localRow * compressedCount;
 
     float mx = -INFINITY;
     for (int k = threadIdx.x; k < rawKeyCount; k += blockDim.x) {
@@ -1697,11 +1947,19 @@ __global__ void DeepSeekV4SparsePrefillCublasLocalSoftmaxKernel(
     float denom = fmaxf(red[0] + expf(sink[h] - safeMx), 1e-30f);
 
     for (int k = threadIdx.x; k < rawKeyCount; k += blockDim.x) {
-        lrow[k] = isfinite(lrow[k]) ? expf(lrow[k] - safeMx) / denom : 0.0f;
+        float p = isfinite(lrow[k]) ? expf(lrow[k] - safeMx) / denom : 0.0f;
+        lrow[k] = p;
+        if (lbrow != nullptr) {
+            lbrow[k] = __float2bfloat16_rn(p);
+        }
     }
     if (crow != nullptr) {
         for (int k = threadIdx.x; k < compressedCount; k += blockDim.x) {
-            crow[k] = isfinite(crow[k]) ? expf(crow[k] - safeMx) / denom : 0.0f;
+            float p = isfinite(crow[k]) ? expf(crow[k] - safeMx) / denom : 0.0f;
+            crow[k] = p;
+            if (cbrow != nullptr) {
+                cbrow[k] = __float2bfloat16_rn(p);
+            }
         }
     }
 }
@@ -1769,6 +2027,41 @@ __global__ void DeepSeekV4SparseDecodeRotaryCastKernel(const float *input, __nv_
     dst[off + i + 1] = __float2bfloat16_rn(a * sn + b * c);
 }
 
+__global__ void DeepSeekV4SparseDecodeRotaryCastBatchKernel(const float *input, __nv_bfloat16 *output,
+                                                            const int *startPositions,
+                                                            int rows, int heads, int dim, int ropeDim,
+                                                            float ropeBase, int originalSeqLen,
+                                                            float ropeFactor, int betaFast,
+                                                            int betaSlow) {
+    int off = dim - ropeDim;
+    int ropePairs = ropeDim >> 1;
+    int workPerRow = off + ropePairs;
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)rows * workPerRow;
+    if (idx >= total) {
+        return;
+    }
+    int item = idx % workPerRow;
+    int row = idx / workPerRow;
+    int b = row / heads;
+    int startPos = startPositions[b];
+    const float *src = input + (uint64_t)row * dim;
+    __nv_bfloat16 *dst = output + (uint64_t)row * dim;
+    if (item < off) {
+        dst[item] = __float2bfloat16_rn(src[item]);
+        return;
+    }
+    int i = (item - off) << 1;
+    float inv = DeepSeekV4InvFreq(i / 2, ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow);
+    float ang = startPos * inv;
+    float c = cosf(ang);
+    float sn = -sinf(ang);
+    float a = src[off + i];
+    float bval = src[off + i + 1];
+    dst[off + i] = __float2bfloat16_rn(a * c - bval * sn);
+    dst[off + i + 1] = __float2bfloat16_rn(a * sn + bval * c);
+}
+
 template <typename XT, typename RT, typename OT>
 __global__ void DeepSeekV4HcPostKernel(const XT *x, const RT *residual, const float *post,
                                        const float *comb, OT *output, int tokens,
@@ -1791,6 +2084,45 @@ __global__ void DeepSeekV4HcPostKernel(const XT *x, const RT *residual, const fl
         v += (double)combRow[src * hcMult + target] * Dsv4ToFloat(resRow[(uint64_t)src * dim + d]);
     }
     output[idx] = Dsv4FromFloat<OT>((float)v);
+}
+
+template <typename XT, typename RT, typename OT>
+__global__ void DeepSeekV4HcPost4Kernel(const XT *x, const RT *residual, const float *post,
+                                        const float *comb, OT *output, int tokens, int dim) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)tokens * dim;
+    if (idx >= total) {
+        return;
+    }
+
+    int d = idx % dim;
+    int t = idx / dim;
+    const RT *resRow = residual + (uint64_t)t * 4 * dim;
+    double r0 = (double)Dsv4ToFloat(resRow[d]);
+    double r1 = (double)Dsv4ToFloat(resRow[(uint64_t)dim + d]);
+    double r2 = (double)Dsv4ToFloat(resRow[(uint64_t)2 * dim + d]);
+    double r3 = (double)Dsv4ToFloat(resRow[(uint64_t)3 * dim + d]);
+    double xv = (double)Dsv4ToFloat(x[(uint64_t)t * dim + d]);
+    const float *postRow = post + (uint64_t)t * 4;
+    const float *combRow = comb + (uint64_t)t * 16;
+    OT *outRow = output + (uint64_t)t * 4 * dim + d;
+
+    double v0 = (double)postRow[0] * xv +
+                (double)combRow[0] * r0 + (double)combRow[4] * r1 +
+                (double)combRow[8] * r2 + (double)combRow[12] * r3;
+    double v1 = (double)postRow[1] * xv +
+                (double)combRow[1] * r0 + (double)combRow[5] * r1 +
+                (double)combRow[9] * r2 + (double)combRow[13] * r3;
+    double v2 = (double)postRow[2] * xv +
+                (double)combRow[2] * r0 + (double)combRow[6] * r1 +
+                (double)combRow[10] * r2 + (double)combRow[14] * r3;
+    double v3 = (double)postRow[3] * xv +
+                (double)combRow[3] * r0 + (double)combRow[7] * r1 +
+                (double)combRow[11] * r2 + (double)combRow[15] * r3;
+    outRow[0] = Dsv4FromFloat<OT>((float)v0);
+    outRow[(uint64_t)dim] = Dsv4FromFloat<OT>((float)v1);
+    outRow[(uint64_t)2 * dim] = Dsv4FromFloat<OT>((float)v2);
+    outRow[(uint64_t)3 * dim] = Dsv4FromFloat<OT>((float)v3);
 }
 
 bool DeepSeekV4PrepareCudaOutput(fastllm::Data &output, fastllm::DataType dataType,
@@ -1837,6 +2169,26 @@ cublasStatus_t DeepSeekV4CublasSgemmStrict(
     return cublasSgemm(
         handle, transa, transb, m, n, k,
         alpha, A, lda, B, ldb, beta, C, ldc);
+#endif
+}
+
+cublasStatus_t DeepSeekV4CublasBf16GemmToFloat(
+        cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+        int m, int n, int k, const float *alpha,
+        const __nv_bfloat16 *A, int lda, const __nv_bfloat16 *B, int ldb,
+        const float *beta, float *C, int ldc) {
+#if CUBLAS_VERSION >= 11000
+    return cublasGemmEx(
+        handle, transa, transb, m, n, k,
+        alpha,
+        A, CUDA_R_16BF, lda,
+        B, CUDA_R_16BF, ldb,
+        beta,
+        C, CUDA_R_32F, ldc,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#else
+    return CUBLAS_STATUS_NOT_SUPPORTED;
 #endif
 }
 
@@ -2019,12 +2371,38 @@ template <typename XT, typename RT>
 bool DeepSeekV4LaunchHcPostByOutput(const fastllm::Data &x, const fastllm::Data &residual,
                                     const float *cudaPost, const float *cudaComb,
                                     fastllm::Data &output, int tokens, int hcMult, int dim) {
-    uint64_t total = (uint64_t)tokens * hcMult * dim;
     int threads = 256;
-    int blocks = (int)((total + threads - 1) / threads);
     const XT *xData = (const XT *)x.cudaData;
     const RT *resData = (const RT *)residual.cudaData;
 
+    int hcPost4MinTokens = 16384;
+    if (const char *env = std::getenv("FASTLLM_DSV4_HCPOST4_MIN_TOKENS")) {
+        hcPost4MinTokens = std::max(1, std::atoi(env));
+    }
+    bool useHcPost4 = hcMult == 4 &&
+                      std::getenv("FASTLLM_DSV4_DISABLE_CUDA_HCPOST4") == nullptr &&
+                      (std::getenv("FASTLLM_DSV4_ENABLE_CUDA_HCPOST4") != nullptr ||
+                       tokens >= hcPost4MinTokens);
+    if (useHcPost4) {
+        uint64_t total = (uint64_t)tokens * dim;
+        int blocks = (int)((total + threads - 1) / threads);
+        if (output.dataType == fastllm::DataType::BFLOAT16) {
+            DeepSeekV4HcPost4Kernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
+                                                         (__nv_bfloat16 *)output.cudaData, tokens, dim);
+            return true;
+        } else if (output.dataType == fastllm::DataType::FLOAT16) {
+            DeepSeekV4HcPost4Kernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
+                                                         (half *)output.cudaData, tokens, dim);
+            return true;
+        } else if (output.dataType == fastllm::DataType::FLOAT32) {
+            DeepSeekV4HcPost4Kernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
+                                                         (float *)output.cudaData, tokens, dim);
+            return true;
+        }
+    }
+
+    uint64_t total = (uint64_t)tokens * hcMult * dim;
+    int blocks = (int)((total + threads - 1) / threads);
     if (output.dataType == fastllm::DataType::BFLOAT16) {
         DeepSeekV4HcPostKernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                     (__nv_bfloat16 *)output.cudaData, tokens, hcMult, dim);
@@ -2069,7 +2447,7 @@ bool DeepSeekV4LaunchSparseDecodeCublas(const void *cudaQ, const void *cudaCompr
     if (std::getenv("FASTLLM_DSV4_DISABLE_CUBLAS_SPARSE_DECODE") != nullptr) {
         return false;
     }
-    int maxCublasKeys = 256 * 1024;
+    int maxCublasKeys = kDeepSeekV4SparseDecodeMaxKeys;
     if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_DECODE_MAX_KEYS")) {
         maxCublasKeys = std::max(1, std::atoi(env));
     }
@@ -2261,6 +2639,58 @@ bool DeepSeekV4LaunchSparseDecodeByCompressed(const void *cudaQ, const void *cud
     return true;
 }
 
+template <typename QT, typename CT>
+bool DeepSeekV4LaunchSparseDecodeBatchOnline(const void * const *cudaQPtrs,
+                                             const float * const *cudaWindowPtrs,
+                                             const void * const *cudaCompressedPtrs,
+                                             const float *cudaSink,
+                                             const int *cudaStartPositions,
+                                             const int *cudaCompressedCounts,
+                                             float *outData, int batch, int heads,
+                                             int dim, int windowSize,
+                                             float softmaxScale) {
+    if (dim <= 0 || dim > 256 * 4 || batch <= 0 || heads <= 0 || windowSize <= 0) {
+        return false;
+    }
+    DeepSeekV4SparseAttentionDecodeCachedBatchOnlineKernel<QT, CT><<<batch * heads, 256>>>(
+        cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
+        cudaStartPositions, cudaCompressedCounts, outData,
+        batch, heads, dim, windowSize, softmaxScale);
+    return true;
+}
+
+template <typename QT>
+bool DeepSeekV4LaunchSparseDecodeBatchByCompressed(const void * const *cudaQPtrs,
+                                                   const float * const *cudaWindowPtrs,
+                                                   const void * const *cudaCompressedPtrs,
+                                                   fastllm::DataType compressedType,
+                                                   const float *cudaSink,
+                                                   const int *cudaStartPositions,
+                                                   const int *cudaCompressedCounts,
+                                                   float *outData, int batch, int heads,
+                                                   int dim, int windowSize,
+                                                   float softmaxScale) {
+    if (compressedType == fastllm::DataType::BFLOAT16) {
+        return DeepSeekV4LaunchSparseDecodeBatchOnline<QT, __nv_bfloat16>(
+            cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
+            cudaStartPositions, cudaCompressedCounts, outData,
+            batch, heads, dim, windowSize, softmaxScale);
+    }
+    if (compressedType == fastllm::DataType::FLOAT16) {
+        return DeepSeekV4LaunchSparseDecodeBatchOnline<QT, half>(
+            cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
+            cudaStartPositions, cudaCompressedCounts, outData,
+            batch, heads, dim, windowSize, softmaxScale);
+    }
+    if (compressedType == fastllm::DataType::FLOAT32) {
+        return DeepSeekV4LaunchSparseDecodeBatchOnline<QT, float>(
+            cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
+            cudaStartPositions, cudaCompressedCounts, outData,
+            batch, heads, dim, windowSize, softmaxScale);
+    }
+    return false;
+}
+
 template <typename QT, typename KT>
 bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
         const fastllm::Data &q, const fastllm::Data &kv, const float *cudaSink,
@@ -2391,7 +2821,7 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
     if (compressedCount <= 0) {
         return false;
     }
-    int maxCompressed = 8192;
+    int maxCompressed = kDeepSeekV4Sparse1MCompressedKeys;
     if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_MAX_COMPRESSED")) {
         maxCompressed = std::max(1, std::atoi(env));
     }
@@ -2477,13 +2907,19 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
 template <typename QT, typename KT>
 bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
         const fastllm::Data &q, const fastllm::Data &kv, const float *cudaSink,
-        float *localScores, float *compressedScores, float *rawKVFloat,
+        float *localScores, float *compressedScores,
+        __nv_bfloat16 *localScoresBf16, __nv_bfloat16 *compressedScoresBf16,
+        float *rawKVFloat,
         float *compressedKVFloat, float *outData,
         int bsz, int seqlen, int heads, int dim, int kvLen,
         int windowSize, int compressRatio, int startPos, int prefixLen,
         int rawStart, int rawKeyCount, int compressedStart, int compressedCount,
-        float softmaxScale, int rowOffset, int rows) {
+        int compressedKVStride, float softmaxScale, int rowOffset, int rows,
+        bool compressedKVFloatReady) {
     if (rows <= 0 || rawKeyCount <= 0 || q.dataType != kv.dataType) {
+        return false;
+    }
+    if (compressedCount < 0 || compressedCount > compressedKVStride) {
         return false;
     }
 
@@ -2497,11 +2933,16 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
     const KT *rawKVPtr = (const KT *)kv.cudaData + ((uint64_t)b * kvLen + rawStart) * dim;
     const KT *compressedKVPtr = compressedCount > 0 ?
         (const KT *)kv.cudaData + ((uint64_t)b * kvLen + compressedStart) * dim : nullptr;
+    bool useBf16TensorGemm = q.dataType == fastllm::DataType::BFLOAT16 &&
+                             localScoresBf16 != nullptr &&
+                             (compressedCount == 0 || compressedScoresBf16 != nullptr);
 
     const float *qForGemm = nullptr;
     const float *rawKVForGemm = nullptr;
     const float *compressedKVForGemm = nullptr;
-    if (q.dataType == fastllm::DataType::FLOAT32) {
+    if (useBf16TensorGemm) {
+        // BF16 Tensor Core path reads q/kv directly and keeps FP32 scores for softmax.
+    } else if (q.dataType == fastllm::DataType::FLOAT32) {
         qForGemm = (const float *)qPtr;
         rawKVForGemm = (const float *)rawKVPtr;
         compressedKVForGemm = (const float *)compressedKVPtr;
@@ -2526,12 +2967,16 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
             if (compressedKVFloat == nullptr) {
                 return false;
             }
-            uint64_t kvElems = (uint64_t)compressedCount * dim;
-            DeepSeekV4SparseDecodeGatherKVKernel<KT><<<
-                (int)((kvElems + threads - 1) / threads), threads>>>(
-                    (const float *)nullptr, compressedKVPtr, compressedKVFloat, 1, dim, 1,
-                    0, compressedCount, 0, compressedCount);
-            compressedKVForGemm = compressedKVFloat;
+            if (compressedKVFloatReady) {
+                compressedKVForGemm = compressedKVFloat + (uint64_t)b * compressedKVStride * dim;
+            } else {
+                uint64_t kvElems = (uint64_t)compressedCount * dim;
+                DeepSeekV4SparseDecodeGatherKVKernel<KT><<<
+                    (int)((kvElems + threads - 1) / threads), threads>>>(
+                        (const float *)nullptr, compressedKVPtr, compressedKVFloat, 1, dim, 1,
+                        0, compressedCount, 0, compressedCount);
+                compressedKVForGemm = compressedKVFloat;
+            }
         }
     }
 
@@ -2539,14 +2984,25 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
     float beta = 0.0f;
     auto handle = getFastllmCublasHandle();
     cublasStatus_t status;
-    status = DeepSeekV4CublasSgemmStrict(
-        handle, CUBLAS_OP_T, CUBLAS_OP_N,
-        rawKeyCount, rows, dim,
-        &alpha,
-        rawKVForGemm, dim,
-        qForGemm, dim,
-        &beta,
-        localScores, rawKeyCount);
+    if (useBf16TensorGemm) {
+        status = DeepSeekV4CublasBf16GemmToFloat(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            rawKeyCount, rows, dim,
+            &alpha,
+            (const __nv_bfloat16 *)rawKVPtr, dim,
+            (const __nv_bfloat16 *)qPtr, dim,
+            &beta,
+            localScores, rawKeyCount);
+    } else {
+        status = DeepSeekV4CublasSgemmStrict(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            rawKeyCount, rows, dim,
+            &alpha,
+            rawKVForGemm, dim,
+            qForGemm, dim,
+            &beta,
+            localScores, rawKeyCount);
+    }
     if (status != CUBLAS_STATUS_SUCCESS) {
         if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
             std::fprintf(stderr,
@@ -2557,14 +3013,25 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
     }
 
     if (compressedCount > 0) {
-        status = DeepSeekV4CublasSgemmStrict(
-            handle, CUBLAS_OP_T, CUBLAS_OP_N,
-            compressedCount, rows, dim,
-            &alpha,
-            compressedKVForGemm, dim,
-            qForGemm, dim,
-            &beta,
-            compressedScores, compressedCount);
+        if (useBf16TensorGemm) {
+            status = DeepSeekV4CublasBf16GemmToFloat(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                compressedCount, rows, dim,
+                &alpha,
+                (const __nv_bfloat16 *)compressedKVPtr, dim,
+                (const __nv_bfloat16 *)qPtr, dim,
+                &beta,
+                compressedScores, compressedCount);
+        } else {
+            status = DeepSeekV4CublasSgemmStrict(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                compressedCount, rows, dim,
+                &alpha,
+                compressedKVForGemm, dim,
+                qForGemm, dim,
+                &beta,
+                compressedScores, compressedCount);
+        }
         if (status != CUBLAS_STATUS_SUCCESS) {
             if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
                 std::fprintf(stderr,
@@ -2576,20 +3043,34 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
     }
 
     DeepSeekV4SparsePrefillCublasLocalSoftmaxKernel<<<rows, 256, 256 * sizeof(float)>>>(
-        localScores, compressedCount > 0 ? compressedScores : nullptr, cudaSink,
+        localScores, compressedCount > 0 ? compressedScores : nullptr,
+        useBf16TensorGemm ? localScoresBf16 : nullptr,
+        useBf16TensorGemm && compressedCount > 0 ? compressedScoresBf16 : nullptr,
+        cudaSink,
         bsz, seqlen, heads, rawStart, rawKeyCount, compressedCount, windowSize, compressRatio,
         startPos, prefixLen, kvLen, rowOffset, rows);
 
     float avAlpha = 1.0f;
     float avBeta = 0.0f;
-    status = DeepSeekV4CublasSgemmStrict(
-        handle, CUBLAS_OP_N, CUBLAS_OP_N,
-        dim, rows, rawKeyCount,
-        &avAlpha,
-        rawKVForGemm, dim,
-        localScores, rawKeyCount,
-        &avBeta,
-        outData, dim);
+    if (useBf16TensorGemm) {
+        status = DeepSeekV4CublasBf16GemmToFloat(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            dim, rows, rawKeyCount,
+            &avAlpha,
+            (const __nv_bfloat16 *)rawKVPtr, dim,
+            localScoresBf16, rawKeyCount,
+            &avBeta,
+            outData, dim);
+    } else {
+        status = DeepSeekV4CublasSgemmStrict(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            dim, rows, rawKeyCount,
+            &avAlpha,
+            rawKVForGemm, dim,
+            localScores, rawKeyCount,
+            &avBeta,
+            outData, dim);
+    }
     if (status != CUBLAS_STATUS_SUCCESS) {
         if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
             std::fprintf(stderr,
@@ -2601,14 +3082,25 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
 
     if (compressedCount > 0) {
         avBeta = 1.0f;
-        status = DeepSeekV4CublasSgemmStrict(
-            handle, CUBLAS_OP_N, CUBLAS_OP_N,
-            dim, rows, compressedCount,
-            &avAlpha,
-            compressedKVForGemm, dim,
-            compressedScores, compressedCount,
-            &avBeta,
-            outData, dim);
+        if (useBf16TensorGemm) {
+            status = DeepSeekV4CublasBf16GemmToFloat(
+                handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                dim, rows, compressedCount,
+                &avAlpha,
+                (const __nv_bfloat16 *)compressedKVPtr, dim,
+                compressedScoresBf16, compressedCount,
+                &avBeta,
+                outData, dim);
+        } else {
+            status = DeepSeekV4CublasSgemmStrict(
+                handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                dim, rows, compressedCount,
+                &avAlpha,
+                compressedKVForGemm, dim,
+                compressedScores, compressedCount,
+                &avBeta,
+                outData, dim);
+        }
         if (status != CUBLAS_STATUS_SUCCESS) {
             if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
                 std::fprintf(stderr,
@@ -2639,13 +3131,15 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
     int rawTotal = realPrefixLen + seqlen;
     int compressedStart = realPrefixLen + seqlen;
     int compressedCount = std::max(0, kvLen - compressedStart);
-    int maxCompressed = 8192;
+    int maxCompressed = kDeepSeekV4Sparse1MCompressedKeys;
     if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_MAX_COMPRESSED")) {
         maxCompressed = std::max(1, std::atoi(env));
     }
     if (compressedCount > maxCompressed || rawTotal <= 0) {
         return false;
     }
+    bool useBf16TensorGemm = q.dataType == fastllm::DataType::BFLOAT16 &&
+                             std::getenv("FASTLLM_DSV4_DISABLE_BF16_SPARSE_PREFILL_GEMM") == nullptr;
 
     int tokenBlock = 64;
     if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_LOCAL_TOKENS")) {
@@ -2659,11 +3153,17 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
         uint64_t tempFloats = (uint64_t)rowsMax * dim;
         uint64_t localScoreFloats = (uint64_t)rowsMax * maxRawKeys;
         uint64_t compressedScoreFloats = (uint64_t)rowsMax * compressedCount;
-        uint64_t rawKVFloats = q.dataType == fastllm::DataType::FLOAT32 ? 0ULL : (uint64_t)maxRawKeys * dim;
-        uint64_t compressedKVFloats = (q.dataType == fastllm::DataType::FLOAT32 || compressedCount <= 0) ?
-            0ULL : (uint64_t)compressedCount * dim;
+        uint64_t rawKVFloats = (q.dataType == fastllm::DataType::FLOAT32 || useBf16TensorGemm) ?
+            0ULL : (uint64_t)maxRawKeys * dim;
+        uint64_t compressedKVFloats = (q.dataType == fastllm::DataType::FLOAT32 ||
+                                       useBf16TensorGemm || compressedCount <= 0) ?
+            0ULL : (uint64_t)bsz * compressedCount * dim;
+        uint64_t localScoreBf16Elems = useBf16TensorGemm ? (uint64_t)rowsMax * maxRawKeys : 0ULL;
+        uint64_t compressedScoreBf16Elems = (useBf16TensorGemm && compressedCount > 0) ?
+            (uint64_t)rowsMax * compressedCount : 0ULL;
         return (tempFloats + localScoreFloats + compressedScoreFloats + rawKVFloats + compressedKVFloats) *
-               sizeof(float);
+                   sizeof(float) +
+               (localScoreBf16Elems + compressedScoreBf16Elems) * sizeof(__nv_bfloat16);
     };
     while (tokenBlock > 1 && calcScratchBytes(tokenBlock) > tempLimit) {
         tokenBlock = std::max(1, tokenBlock / 2);
@@ -2674,10 +3174,18 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
     size_t tempBytes = (size_t)rowsMax * dim * sizeof(float);
     size_t localScoreBytes = (size_t)rowsMax * maxRawKeys * sizeof(float);
     size_t compressedScoreBytes = (size_t)rowsMax * compressedCount * sizeof(float);
-    size_t rawKVBytes = q.dataType == fastllm::DataType::FLOAT32 ? 0 : (size_t)maxRawKeys * dim * sizeof(float);
-    size_t compressedKVBytes = (q.dataType == fastllm::DataType::FLOAT32 || compressedCount <= 0) ?
-        0 : (size_t)compressedCount * dim * sizeof(float);
-    size_t scratchBytes = tempBytes + localScoreBytes + compressedScoreBytes + rawKVBytes + compressedKVBytes;
+    size_t rawKVBytes = (q.dataType == fastllm::DataType::FLOAT32 || useBf16TensorGemm) ?
+        0 : (size_t)maxRawKeys * dim * sizeof(float);
+    size_t compressedKVBytes = (q.dataType == fastllm::DataType::FLOAT32 ||
+                                useBf16TensorGemm || compressedCount <= 0) ?
+        0 : (size_t)bsz * compressedCount * dim * sizeof(float);
+    size_t localScoreBf16Bytes = useBf16TensorGemm ?
+        (size_t)rowsMax * maxRawKeys * sizeof(__nv_bfloat16) : 0;
+    size_t compressedScoreBf16Bytes = (useBf16TensorGemm && compressedCount > 0) ?
+        (size_t)rowsMax * compressedCount * sizeof(__nv_bfloat16) : 0;
+    size_t scratchBytes = tempBytes + localScoreBytes + compressedScoreBytes +
+                          rawKVBytes + compressedKVBytes +
+                          localScoreBf16Bytes + compressedScoreBf16Bytes;
     if (scratchBytes == 0) {
         return false;
     }
@@ -2692,6 +3200,30 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
         (float *)(scratch + tempBytes + localScoreBytes + compressedScoreBytes);
     float *compressedKVFloat = compressedKVBytes == 0 ? nullptr :
         (float *)(scratch + tempBytes + localScoreBytes + compressedScoreBytes + rawKVBytes);
+    __nv_bfloat16 *localScoresBf16 = localScoreBf16Bytes == 0 ? nullptr :
+        (__nv_bfloat16 *)(scratch + tempBytes + localScoreBytes + compressedScoreBytes +
+                          rawKVBytes + compressedKVBytes);
+    __nv_bfloat16 *compressedScoresBf16 = compressedScoreBf16Bytes == 0 ? nullptr :
+        (__nv_bfloat16 *)(scratch + tempBytes + localScoreBytes + compressedScoreBytes +
+                          rawKVBytes + compressedKVBytes + localScoreBf16Bytes);
+    bool compressedKVFloatReady = false;
+    if (compressedKVFloat != nullptr && compressedCount > 0) {
+        uint64_t compressedElems = (uint64_t)bsz * compressedCount * dim;
+        int threads = 256;
+        if (kv.dataType == fastllm::DataType::BFLOAT16) {
+            DeepSeekV4SparsePrefillCastCompressedKVKernel<<<
+                (int)((compressedElems + threads - 1) / threads), threads>>>(
+                    (const __nv_bfloat16 *)kv.cudaData, compressedKVFloat,
+                    bsz, kvLen, compressedStart, compressedCount, dim);
+            compressedKVFloatReady = true;
+        } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+            DeepSeekV4SparsePrefillCastCompressedKVKernel<<<
+                (int)((compressedElems + threads - 1) / threads), threads>>>(
+                    (const half *)kv.cudaData, compressedKVFloat,
+                    bsz, kvLen, compressedStart, compressedCount, dim);
+            compressedKVFloatReady = true;
+        }
+    }
 
     bool ok = true;
     for (int b = 0; b < bsz && ok; b++) {
@@ -2706,21 +3238,32 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
                 ok = false;
                 break;
             }
+            int activeCompressedCount = 0;
+            if (compressRatio > 0 && compressedCount > 0) {
+                activeCompressedCount = std::min(compressedCount,
+                                                 (startPos + tokenStart + tokenCount) / compressRatio);
+            }
             if (q.dataType == fastllm::DataType::BFLOAT16) {
                 ok = DeepSeekV4LaunchSparsePrefillLocalCublasSegment<__nv_bfloat16, __nv_bfloat16>(
-                    q, kv, cudaSink, localScores, compressedScores, rawKVFloat, compressedKVFloat, cudaTemp,
+                    q, kv, cudaSink, localScores, compressedScores, localScoresBf16, compressedScoresBf16,
+                    rawKVFloat, compressedKVFloat, cudaTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
-                    rawStart, rawKeyCount, compressedStart, compressedCount, softmaxScale, rowOffset, rows);
+                    rawStart, rawKeyCount, compressedStart, activeCompressedCount, compressedCount,
+                    softmaxScale, rowOffset, rows, compressedKVFloatReady);
             } else if (q.dataType == fastllm::DataType::FLOAT16) {
                 ok = DeepSeekV4LaunchSparsePrefillLocalCublasSegment<half, half>(
-                    q, kv, cudaSink, localScores, compressedScores, rawKVFloat, compressedKVFloat, cudaTemp,
+                    q, kv, cudaSink, localScores, compressedScores, nullptr, nullptr,
+                    rawKVFloat, compressedKVFloat, cudaTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
-                    rawStart, rawKeyCount, compressedStart, compressedCount, softmaxScale, rowOffset, rows);
+                    rawStart, rawKeyCount, compressedStart, activeCompressedCount, compressedCount,
+                    softmaxScale, rowOffset, rows, compressedKVFloatReady);
             } else if (q.dataType == fastllm::DataType::FLOAT32) {
                 ok = DeepSeekV4LaunchSparsePrefillLocalCublasSegment<float, float>(
-                    q, kv, cudaSink, localScores, compressedScores, rawKVFloat, compressedKVFloat, cudaTemp,
+                    q, kv, cudaSink, localScores, compressedScores, nullptr, nullptr,
+                    rawKVFloat, compressedKVFloat, cudaTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
-                    rawStart, rawKeyCount, compressedStart, compressedCount, softmaxScale, rowOffset, rows);
+                    rawStart, rawKeyCount, compressedStart, activeCompressedCount, compressedCount,
+                    softmaxScale, rowOffset, rows, compressedKVFloatReady);
             } else {
                 ok = false;
             }
@@ -2792,6 +3335,39 @@ bool DeepSeekV4LaunchSparsePrefillByQ(const fastllm::Data &q, const fastllm::Dat
     return false;
 }
 
+bool DeepSeekV4LaunchHcPreCublasDots(const fastllm::Data &x, const fastllm::Data &hcFn,
+                                     float *dotsData, int tokens, int flatDim,
+                                     int mixHc, int dotsStride) {
+    if (std::getenv("FASTLLM_DSV4_DISABLE_CUDA_HCPRE_CUBLAS") != nullptr) {
+        return false;
+    }
+    cudaDataType_t xType, wType;
+    if (!DeepSeekV4CublasDataType(x.dataType, xType) ||
+        !DeepSeekV4CublasDataType(hcFn.dataType, wType)) {
+        return false;
+    }
+    float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t status = cublasGemmEx(
+        getFastllmCublasHandle(),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        mixHc, tokens, flatDim,
+        &alpha,
+        hcFn.cudaData, wType, flatDim,
+        x.cudaData, xType, flatDim,
+        &beta,
+        dotsData, CUDA_R_32F, dotsStride,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        if (std::getenv("FASTLLM_DSV4_DEBUG_CUDA_HCPRE_CUBLAS") != nullptr) {
+            std::fprintf(stderr, "DeepSeekV4HcPre cuBLAS dots failed: status=%d tokens=%d flatDim=%d mixHc=%d xType=%d wType=%d\n",
+                         (int)status, tokens, flatDim, mixHc, (int)x.dataType, (int)hcFn.dataType);
+        }
+        return false;
+    }
+    return true;
+}
+
 template <typename XT>
 bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
                                    const fastllm::Data &hcScale, const fastllm::Data &hcBase,
@@ -2833,27 +3409,32 @@ bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &
     return true;
 }
 
-template <typename InT, typename OutT>
-void DeepSeekV4LaunchRMSNormTyped(const fastllm::Data &input, const fastllm::Data &weight,
-                                  fastllm::Data &output, int rows, int dim, float eps) {
+template <typename XT>
+bool DeepSeekV4LaunchHcPreCublasByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
+                                         const fastllm::Data &hcScale, const fastllm::Data &hcBase,
+                                         fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb,
+                                         float *dotsData,
+                                         int tokens, int dim, int hcMult, int sinkhornIters,
+                                         float eps, float normEps) {
     int threads = 256;
-    DeepSeekV4RMSNormKernel<<<rows, threads, threads * sizeof(float)>>>(
-        (const InT *)input.cudaData, (const float *)weight.cudaData,
-        (OutT *)output.cudaData, rows, dim, eps);
-}
-
-template <typename InT>
-bool DeepSeekV4LaunchRMSNormByOutput(const fastllm::Data &input, const fastllm::Data &weight,
-                                     fastllm::Data &output, int rows, int dim, float eps) {
-    if (output.dataType == fastllm::DataType::BFLOAT16) {
-        DeepSeekV4LaunchRMSNormTyped<InT, __nv_bfloat16>(input, weight, output, rows, dim, eps);
-    } else if (output.dataType == fastllm::DataType::FLOAT16) {
-        DeepSeekV4LaunchRMSNormTyped<InT, half>(input, weight, output, rows, dim, eps);
-    } else if (output.dataType == fastllm::DataType::FLOAT32) {
-        DeepSeekV4LaunchRMSNormTyped<InT, float>(input, weight, output, rows, dim, eps);
-    } else {
+    int mixHc = (2 + hcMult) * hcMult;
+    int flatDim = hcMult * dim;
+    int dotsStride = mixHc + 1;
+    if (!DeepSeekV4LaunchHcPreCublasDots(x, hcFn, dotsData, tokens, flatDim, mixHc, dotsStride)) {
         return false;
     }
+
+    DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
+        (const XT *)x.cudaData, dotsData, tokens, flatDim, dotsStride);
+
+    int finishParts = DeepSeekV4HcPreFinishParts(dim, threads);
+    dim3 finishGrid(tokens, finishParts);
+    size_t finishSharedBytes = (size_t)(mixHc + hcMult + hcMult * hcMult + hcMult * 2) * sizeof(float);
+    DeepSeekV4HcPreFinishKernel<<<finishGrid, threads, finishSharedBytes>>>(
+        (const XT *)x.cudaData, dotsData,
+        (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
+        (XT *)y.cudaData, (float *)post.cudaData, (float *)comb.cudaData,
+        tokens, dim, hcMult, sinkhornIters, eps, normEps, dotsStride, 1);
     return true;
 }
 
@@ -2906,6 +3487,37 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
         !DeepSeekV4PrepareCudaOutput(comb, fastllm::DataType::FLOAT32, {bsz, seqlen, hcMult, hcMult})) {
         return false;
     }
+
+    int cublasMinTokens = 128;
+    if (const char *env = std::getenv("FASTLLM_DSV4_HCPRE_CUBLAS_MIN_TOKENS")) {
+        cublasMinTokens = std::max(1, std::atoi(env));
+    }
+    if (std::getenv("FASTLLM_DSV4_DISABLE_CUDA_HCPRE_CUBLAS") == nullptr &&
+        tokens >= cublasMinTokens) {
+        float *cublasDots = (float *)FastllmCudaMalloc((size_t)tokens * (mixHc + 1) * sizeof(float));
+        if (cublasDots != nullptr) {
+            bool cublasOk = false;
+            if (x.dataType == fastllm::DataType::BFLOAT16) {
+                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<__nv_bfloat16>(
+                    x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
+                    tokens, dim, hcMult, sinkhornIters, eps, normEps);
+            } else if (x.dataType == fastllm::DataType::FLOAT16) {
+                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<half>(
+                    x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
+                    tokens, dim, hcMult, sinkhornIters, eps, normEps);
+            } else if (x.dataType == fastllm::DataType::FLOAT32) {
+                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<float>(
+                    x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
+                    tokens, dim, hcMult, sinkhornIters, eps, normEps);
+            }
+            DeviceSync();
+            FastllmCudaFree(cublasDots);
+            if (cublasOk) {
+                return true;
+            }
+        }
+    }
+
     int dotParts = DeepSeekV4HcPreDotParts(flatDim, 256);
     float *dotsData = (float *)FastllmCudaMalloc((size_t)tokens * (mixHc + 1) * dotParts * sizeof(float));
     if (dotsData == nullptr) {
@@ -2962,39 +3574,6 @@ extern "C" bool FastllmCudaDeepSeekV4HcPreDots(const fastllm::Data &x, const fas
     FastllmCudaFinishOutput(dotsFloat, cudaOutput);
     dotsFloat.cudaData = nullptr;
     dotsFloat.dataDevice = fastllm::DataDevice::CPU;
-    return ok;
-}
-
-extern "C" bool FastllmCudaDeepSeekV4RMSNorm(const fastllm::Data &input, fastllm::Data &weight,
-                                             float eps, fastllm::Data &output,
-                                             fastllm::DataType outputType) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA || weight.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dims.empty() || weight.dataType != fastllm::DataType::FLOAT32 ||
-        weight.Count(0) != (uint64_t)input.dims.back()) {
-        return false;
-    }
-
-    bool inPlace = (&input == &output);
-    if (inPlace && outputType != input.dataType) {
-        return false;
-    }
-    if (!inPlace && !DeepSeekV4PrepareCudaOutput(output, outputType, input.dims)) {
-        return false;
-    }
-
-    int dim = input.dims.back();
-    int rows = (int)(input.Count(0) / dim);
-    bool ok = false;
-    if (input.dataType == fastllm::DataType::BFLOAT16) {
-        ok = DeepSeekV4LaunchRMSNormByOutput<__nv_bfloat16>(input, weight, output, rows, dim, eps);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
-        ok = DeepSeekV4LaunchRMSNormByOutput<half>(input, weight, output, rows, dim, eps);
-    } else if (input.dataType == fastllm::DataType::FLOAT32) {
-        ok = DeepSeekV4LaunchRMSNormByOutput<float>(input, weight, output, rows, dim, eps);
-    } else {
-        return false;
-    }
-    DeviceSync();
     return ok;
 }
 
@@ -3067,28 +3646,139 @@ extern "C" bool FastllmCudaDeepSeekV4RotaryQuant(fastllm::Data &x, int ropeDim, 
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4UpdateWindowKVCache(const fastllm::Data &kv, int startPos,
-                                                         int windowSize, fastllm::Data &windowKV) {
-    if (kv.dataDevice != fastllm::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] != 1 ||
+extern "C" bool FastllmCudaDeepSeekV4StoreWindowKVCache(const fastllm::Data &kv, int startPos,
+                                                        int windowSize, fastllm::Data &windowKV) {
+    if (kv.dataDevice != fastllm::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] <= 0 ||
         startPos < 0 || windowSize <= 0) {
         return false;
     }
-    int bsz = kv.dims[0], headDim = kv.dims[2];
+    int bsz = kv.dims[0], seqlen = kv.dims[1], headDim = kv.dims[2];
     if (!DeepSeekV4PrepareCudaOutput(windowKV, fastllm::DataType::FLOAT32, {bsz, windowSize, headDim})) {
         return false;
     }
-    int total = bsz * headDim;
+    int total = bsz * windowSize * headDim;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+        DeepSeekV4StoreWindowKVCacheKernel<<<blocks, threads>>>(
+            (__nv_bfloat16 *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
+    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+        DeepSeekV4StoreWindowKVCacheKernel<<<blocks, threads>>>(
+            (half *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
+    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+        DeepSeekV4StoreWindowKVCacheKernel<<<blocks, threads>>>(
+            (float *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
+    } else {
+        return false;
+    }
+    DeviceSync();
+    return true;
+}
+
+extern "C" bool FastllmCudaDeepSeekV4UpdateWindowKVCache(const fastllm::Data &kv, int startPos,
+                                                         int windowSize, fastllm::Data &windowKV) {
+    if (kv.dataDevice != fastllm::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] <= 0 ||
+        startPos < 0 || windowSize <= 0) {
+        return false;
+    }
+    int bsz = kv.dims[0], seqlen = kv.dims[1], headDim = kv.dims[2];
+    if (!DeepSeekV4PrepareCudaOutput(windowKV, fastllm::DataType::FLOAT32, {bsz, windowSize, headDim})) {
+        return false;
+    }
+    int total = bsz * seqlen * headDim;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
     if (kv.dataType == fastllm::DataType::BFLOAT16) {
         DeepSeekV4UpdateWindowKVCacheKernel<<<blocks, threads>>>(
-            (__nv_bfloat16 *)kv.cudaData, (float *)windowKV.cudaData, bsz, headDim, startPos, windowSize);
+            (__nv_bfloat16 *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
     } else if (kv.dataType == fastllm::DataType::FLOAT16) {
         DeepSeekV4UpdateWindowKVCacheKernel<<<blocks, threads>>>(
-            (half *)kv.cudaData, (float *)windowKV.cudaData, bsz, headDim, startPos, windowSize);
+            (half *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
     } else if (kv.dataType == fastllm::DataType::FLOAT32) {
         DeepSeekV4UpdateWindowKVCacheKernel<<<blocks, threads>>>(
-            (float *)kv.cudaData, (float *)windowKV.cudaData, bsz, headDim, startPos, windowSize);
+            (float *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
+    } else {
+        return false;
+    }
+    DeviceSync();
+    return true;
+}
+
+extern "C" bool FastllmCudaDeepSeekV4BuildWindowKVPrefix(const fastllm::Data &windowKV, int startPos,
+                                                         int windowSize, int prefixLen,
+                                                         fastllm::Data &output) {
+    if (windowKV.dataDevice != fastllm::DataDevice::CUDA ||
+        windowKV.dataType != fastllm::DataType::FLOAT32 ||
+        windowKV.dims.size() != 3 || prefixLen <= 0 || startPos < prefixLen ||
+        windowSize <= 0 || windowKV.dims[1] != windowSize) {
+        return false;
+    }
+    int bsz = windowKV.dims[0], headDim = windowKV.dims[2];
+    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::FLOAT32, {bsz, prefixLen, headDim})) {
+        return false;
+    }
+    int total = bsz * prefixLen * headDim;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    DeepSeekV4BuildWindowKVPrefixKernel<<<blocks, threads>>>(
+        (const float *)windowKV.cudaData, (float *)output.cudaData,
+        bsz, prefixLen, headDim, startPos, windowSize);
+    DeviceSync();
+    return true;
+}
+
+extern "C" bool FastllmCudaDeepSeekV4BuildCompressedKV(const fastllm::Data &kv,
+                                                       const fastllm::Data &score,
+                                                       const fastllm::Data &ape,
+                                                       int rawTokenBase, int rawLen,
+                                                       int blockStart, int blockCount,
+                                                       int compressRatio, int headDim,
+                                                       int wideDim, bool overlap,
+                                                       fastllm::Data &output) {
+    if (kv.dataDevice != fastllm::DataDevice::CUDA ||
+        score.dataDevice != fastllm::DataDevice::CUDA ||
+        ape.dataDevice != fastllm::DataDevice::CUDA ||
+        ape.dataType != fastllm::DataType::FLOAT32 ||
+        score.dataType != kv.dataType ||
+        kv.dims.size() != 3 || score.dims != kv.dims ||
+        rawLen <= 0 || blockCount <= 0 || compressRatio <= 0 ||
+        headDim <= 0 || wideDim <= 0 || kv.dims[1] < rawLen ||
+        kv.dims[2] != wideDim || rawTokenBase < 0) {
+        return false;
+    }
+    int bsz = kv.dims[0];
+    if (ape.Count(0) < (uint64_t)compressRatio * wideDim) {
+        return false;
+    }
+    int firstNeededToken = blockStart * compressRatio;
+    if (overlap && blockStart > 0) {
+        firstNeededToken = (blockStart - 1) * compressRatio;
+    }
+    int lastNeededToken = (blockStart + blockCount) * compressRatio;
+    if (rawTokenBase > firstNeededToken || rawTokenBase + rawLen < lastNeededToken) {
+        return false;
+    }
+    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::FLOAT32, {bsz, blockCount, headDim})) {
+        return false;
+    }
+    uint64_t total = (uint64_t)bsz * blockCount * headDim;
+    int threads = 256;
+    int blocks = (int)((total + threads - 1) / threads);
+    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+        DeepSeekV4BuildCompressedKVKernel<<<blocks, threads>>>(
+            (const __nv_bfloat16 *)kv.cudaData, (const __nv_bfloat16 *)score.cudaData,
+            (const float *)ape.cudaData, (float *)output.cudaData, bsz, rawTokenBase, rawLen,
+            blockStart, blockCount, compressRatio, headDim, wideDim, overlap);
+    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+        DeepSeekV4BuildCompressedKVKernel<<<blocks, threads>>>(
+            (const half *)kv.cudaData, (const half *)score.cudaData,
+            (const float *)ape.cudaData, (float *)output.cudaData, bsz, rawTokenBase, rawLen,
+            blockStart, blockCount, compressRatio, headDim, wideDim, overlap);
+    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+        DeepSeekV4BuildCompressedKVKernel<<<blocks, threads>>>(
+            (const float *)kv.cudaData, (const float *)score.cudaData,
+            (const float *)ape.cudaData, (float *)output.cudaData, bsz, rawTokenBase, rawLen,
+            blockStart, blockCount, compressRatio, headDim, wideDim, overlap);
     } else {
         return false;
     }
@@ -3262,8 +3952,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionPrefill(const fastllm::Data 
 }
 
 extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::Data &q,
-                                                                 const fastllm::Data *windowKVData,
-                                                                 const float *windowKV,
+                                                                 const fastllm::Data &windowKV,
                                                                  const fastllm::Data &compressedKV,
                                                                  fastllm::Data &attnSink,
                                                                  int windowSize, int startPos,
@@ -3278,6 +3967,8 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
         windowSize + compressedCount > kDeepSeekV4SparseDecodeMaxKeys ||
         ropeDim <= 0 || ropeDim > q.dims[3] ||
         q.dataDevice != fastllm::DataDevice::CUDA ||
+        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
+        windowKV.dataType != fastllm::DataType::FLOAT32 ||
         attnSink.dataDevice != fastllm::DataDevice::CUDA ||
         attnSink.dataType != fastllm::DataType::FLOAT32 ||
         (compressedCount > 0 && compressedKV.dataDevice != fastllm::DataDevice::CUDA)) {
@@ -3285,29 +3976,26 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
     }
     int bsz = q.dims[0], heads = q.dims[2], dim = q.dims[3];
     if (attnSink.Count(0) != (uint64_t)heads ||
+        windowKV.Count(0) != (uint64_t)bsz * windowSize * dim ||
         (compressedCount > 0 && compressedKV.Count(0) != (uint64_t)bsz * compressedCount * dim)) {
         return false;
     }
-    const float *cudaWindow = nullptr;
-    bool ownCudaWindow = false;
-    if (windowKVData != nullptr && windowKVData->dataDevice == fastllm::DataDevice::CUDA &&
-        windowKVData->dataType == fastllm::DataType::FLOAT32 &&
-        windowKVData->Count(0) == (uint64_t)bsz * windowSize * dim) {
-        cudaWindow = (const float *)windowKVData->cudaData;
-    } else if (windowKV != nullptr) {
-        size_t windowBytes = (size_t)bsz * windowSize * dim * sizeof(float);
-        float *tmpWindow = (float *)FastllmCudaMalloc(windowBytes);
-        FastllmCudaCopyFromHostToDevice(tmpWindow, (void *)windowKV, windowBytes);
-        cudaWindow = tmpWindow;
-        ownCudaWindow = true;
-    } else {
+    int curDevice = FastllmCudaGetDevice();
+    int qDevice = q.cudaData == nullptr ? -1 : GetPointerDeviceId(q.cudaData);
+    int windowDevice = windowKV.cudaData == nullptr ? -1 : GetPointerDeviceId(windowKV.cudaData);
+    int compressedDevice = compressedCount > 0 && compressedKV.cudaData != nullptr ?
+                           GetPointerDeviceId(compressedKV.cudaData) : qDevice;
+    int sinkDevice = attnSink.cudaData == nullptr ? -1 : GetPointerDeviceId(attnSink.cudaData);
+    int kernelDevice = qDevice >= 0 ? qDevice : curDevice;
+    if ((qDevice >= 0 && qDevice != curDevice) ||
+        (windowDevice >= 0 && windowDevice != kernelDevice) ||
+        (compressedCount > 0 && compressedDevice >= 0 && compressedDevice != kernelDevice) ||
+        (sinkDevice >= 0 && sinkDevice != kernelDevice)) {
         return false;
     }
+    const float *cudaWindow = (const float *)windowKV.cudaData;
 
     if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16, {bsz, 1, heads, dim})) {
-        if (ownCudaWindow) {
-            FastllmCudaFree((void *)cudaWindow);
-        }
         return false;
     }
 
@@ -3384,9 +4072,173 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
         }
     }
 
-    if (ownCudaWindow) {
-        FastllmCudaFree((void *)cudaWindow);
+    FastllmCudaFree(cudaTemp);
+    return ok;
+}
+
+extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
+                                                                 const std::vector<fastllm::Data*> &qParts,
+                                                                 const std::vector<fastllm::Data*> &windowKVs,
+                                                                 const std::vector<fastllm::Data*> &compressedKVs,
+                                                                 fastllm::Data &attnSink,
+                                                                 int windowSize,
+                                                                 const std::vector<int> &startPositions,
+                                                                 const std::vector<int> &compressedCounts,
+                                                                 int ropeDim, float ropeBase,
+                                                                 int originalSeqLen,
+                                                                 float ropeFactor, int betaFast,
+                                                                 int betaSlow, float softmaxScale,
+                                                                 fastllm::Data &output) {
+    if (std::getenv("FASTLLM_DSV4_DISABLE_BATCH_SPARSE_DECODE") != nullptr) {
+        return false;
     }
+    int batch = (int)qParts.size();
+    if (batch <= 0 || (int)windowKVs.size() != batch || (int)compressedKVs.size() != batch ||
+        (int)startPositions.size() != batch || (int)compressedCounts.size() != batch ||
+        windowSize <= 0 || ropeDim <= 0) {
+        return false;
+    }
+    if (qParts[0] == nullptr || qParts[0]->dims.size() != 4 || qParts[0]->dims[0] != 1 ||
+        qParts[0]->dims[1] != 1 || qParts[0]->dataDevice != fastllm::DataDevice::CUDA) {
+        return false;
+    }
+    int heads = qParts[0]->dims[2], dim = qParts[0]->dims[3];
+    if (heads <= 0 || dim <= 0 || ropeDim > dim || dim > 256 * 4 ||
+        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
+        attnSink.dataType != fastllm::DataType::FLOAT32 ||
+        attnSink.Count(0) != (uint64_t)heads) {
+        return false;
+    }
+
+    fastllm::DataType qType = qParts[0]->dataType;
+    fastllm::DataType compressedType = fastllm::DataType::FLOAT32;
+    bool hasCompressed = false;
+    std::vector<const void*> qPtrs(batch, nullptr);
+    std::vector<const float*> windowPtrs(batch, nullptr);
+    std::vector<const void*> compressedPtrs(batch, nullptr);
+    for (int b = 0; b < batch; b++) {
+        const fastllm::Data *q = qParts[b];
+        const fastllm::Data *windowKV = windowKVs[b];
+        const fastllm::Data *compressedKV = compressedKVs[b];
+        int startPos = startPositions[b];
+        int compressedCount = compressedCounts[b];
+        int liveWindow = startPos >= windowSize - 1 ? windowSize : (startPos + 1);
+        if (q == nullptr || windowKV == nullptr || startPos < 0 || compressedCount < 0 ||
+            liveWindow + compressedCount <= 0 ||
+            liveWindow + compressedCount > kDeepSeekV4SparseDecodeMaxKeys ||
+            q->dims.size() != 4 || q->dims[0] != 1 || q->dims[1] != 1 ||
+            q->dims[2] != heads || q->dims[3] != dim ||
+            q->dataType != qType || q->dataDevice != fastllm::DataDevice::CUDA ||
+            windowKV->dataDevice != fastllm::DataDevice::CUDA ||
+            windowKV->dataType != fastllm::DataType::FLOAT32 ||
+            windowKV->Count(0) != (uint64_t)windowSize * dim) {
+            return false;
+        }
+        qPtrs[b] = q->cudaData;
+        windowPtrs[b] = (const float*)windowKV->cudaData;
+        if (compressedCount > 0) {
+            if (compressedKV == nullptr ||
+                compressedKV->dataDevice != fastllm::DataDevice::CUDA ||
+                compressedKV->Count(0) < (uint64_t)compressedCount * dim) {
+                return false;
+            }
+            if (!hasCompressed) {
+                compressedType = compressedKV->dataType;
+                hasCompressed = true;
+            } else if (compressedKV->dataType != compressedType) {
+                return false;
+            }
+            if (compressedType != fastllm::DataType::BFLOAT16 &&
+                compressedType != fastllm::DataType::FLOAT16 &&
+                compressedType != fastllm::DataType::FLOAT32) {
+                return false;
+            }
+            compressedPtrs[b] = compressedKV->cudaData;
+        }
+    }
+    if (!hasCompressed) {
+        compressedType = fastllm::DataType::FLOAT32;
+    }
+    if (qType != fastllm::DataType::BFLOAT16 &&
+        qType != fastllm::DataType::FLOAT16 &&
+        qType != fastllm::DataType::FLOAT32) {
+        return false;
+    }
+
+    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16, {batch, 1, heads, dim})) {
+        return false;
+    }
+
+    const void **cudaQPtrs = (const void**)FastllmCudaMalloc((size_t)batch * sizeof(void*));
+    const float **cudaWindowPtrs = (const float**)FastllmCudaMalloc((size_t)batch * sizeof(float*));
+    const void **cudaCompressedPtrs = (const void**)FastllmCudaMalloc((size_t)batch * sizeof(void*));
+    int *cudaStartPositions = (int*)FastllmCudaMalloc((size_t)batch * sizeof(int));
+    int *cudaCompressedCounts = (int*)FastllmCudaMalloc((size_t)batch * sizeof(int));
+    float *cudaTemp = (float*)FastllmCudaMalloc((size_t)batch * heads * dim * sizeof(float));
+    if (cudaQPtrs == nullptr || cudaWindowPtrs == nullptr || cudaCompressedPtrs == nullptr ||
+        cudaStartPositions == nullptr || cudaCompressedCounts == nullptr || cudaTemp == nullptr) {
+        if (cudaQPtrs != nullptr) {
+            FastllmCudaFree((void*)cudaQPtrs);
+        }
+        if (cudaWindowPtrs != nullptr) {
+            FastllmCudaFree((void*)cudaWindowPtrs);
+        }
+        if (cudaCompressedPtrs != nullptr) {
+            FastllmCudaFree((void*)cudaCompressedPtrs);
+        }
+        if (cudaStartPositions != nullptr) {
+            FastllmCudaFree(cudaStartPositions);
+        }
+        if (cudaCompressedCounts != nullptr) {
+            FastllmCudaFree(cudaCompressedCounts);
+        }
+        if (cudaTemp != nullptr) {
+            FastllmCudaFree(cudaTemp);
+        }
+        return false;
+    }
+
+    cudaMemcpy((void*)cudaQPtrs, qPtrs.data(), (size_t)batch * sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy((void*)cudaWindowPtrs, windowPtrs.data(), (size_t)batch * sizeof(float*), cudaMemcpyHostToDevice);
+    cudaMemcpy((void*)cudaCompressedPtrs, compressedPtrs.data(), (size_t)batch * sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(cudaStartPositions, startPositions.data(), (size_t)batch * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(cudaCompressedCounts, compressedCounts.data(), (size_t)batch * sizeof(int), cudaMemcpyHostToDevice);
+
+    bool ok = false;
+    if (qType == fastllm::DataType::BFLOAT16) {
+        ok = DeepSeekV4LaunchSparseDecodeBatchByCompressed<__nv_bfloat16>(
+            cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, compressedType,
+            (const float*)attnSink.cudaData, cudaStartPositions, cudaCompressedCounts,
+            cudaTemp, batch, heads, dim, windowSize, softmaxScale);
+    } else if (qType == fastllm::DataType::FLOAT16) {
+        ok = DeepSeekV4LaunchSparseDecodeBatchByCompressed<half>(
+            cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, compressedType,
+            (const float*)attnSink.cudaData, cudaStartPositions, cudaCompressedCounts,
+            cudaTemp, batch, heads, dim, windowSize, softmaxScale);
+    } else if (qType == fastllm::DataType::FLOAT32) {
+        ok = DeepSeekV4LaunchSparseDecodeBatchByCompressed<float>(
+            cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, compressedType,
+            (const float*)attnSink.cudaData, cudaStartPositions, cudaCompressedCounts,
+            cudaTemp, batch, heads, dim, windowSize, softmaxScale);
+    }
+
+    if (ok) {
+        int rows = batch * heads;
+        int threads = 128;
+        int rotaryWorkPerRow = dim - ropeDim + (ropeDim >> 1);
+        int blocks = (rows * rotaryWorkPerRow + threads - 1) / threads;
+        DeepSeekV4SparseDecodeRotaryCastBatchKernel<<<blocks, threads>>>(
+            cudaTemp, (__nv_bfloat16*)output.cudaData, cudaStartPositions,
+            rows, heads, dim, ropeDim, ropeBase, originalSeqLen,
+            ropeFactor, betaFast, betaSlow);
+        DeviceSync();
+    }
+
+    FastllmCudaFree((void*)cudaQPtrs);
+    FastllmCudaFree((void*)cudaWindowPtrs);
+    FastllmCudaFree((void*)cudaCompressedPtrs);
+    FastllmCudaFree(cudaStartPositions);
+    FastllmCudaFree(cudaCompressedCounts);
     FastllmCudaFree(cudaTemp);
     return ok;
 }

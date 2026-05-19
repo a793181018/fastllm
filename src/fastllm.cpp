@@ -86,6 +86,23 @@ namespace fastllm {
             }
         }
 
+#ifdef USE_CUDA
+        static void *CudaMallocForData(const Data &data, uint64_t bytes) {
+            if (data.isModelWeight && !data.directMemory) {
+                return FastllmCudaMallocModelWeight(bytes);
+            }
+            return data.directMemory ? FastllmCudaDirectMalloc(bytes) : FastllmCudaMalloc(bytes);
+        }
+
+        static void CudaFreeForData(const Data &data, void *ptr) {
+            if (data.directMemory) {
+                FastllmCudaDirectFree(ptr);
+            } else {
+                FastllmCudaFree(ptr);
+            }
+        }
+#endif
+
         static void PrintRangesInline(const std::vector <std::pair <int, int> > &ranges) {
             if (ranges.empty()) {
                 printf("(no range)");
@@ -212,6 +229,7 @@ namespace fastllm {
     static bool historyCacheInCPU = false;
     static bool cudaEmbedding = false;
     static bool cudaSharedExpert = false;
+    static int cudaSlabMB = 0;
     static bool enableAMX = false;
     static int maxTokens = -1;
     static int defaultPageLen = 128;
@@ -310,6 +328,17 @@ namespace fastllm {
         return cudaEmbedding;
     }
 
+    void SetCudaSlabMB(int mb) {
+        cudaSlabMB = std::max(0, mb);
+#ifdef USE_CUDA
+        FastllmCudaSetWeightSlabBytes((size_t)cudaSlabMB * 1024ULL * 1024ULL);
+#endif
+    }
+
+    int GetCudaSlabMB() {
+        return cudaSlabMB;
+    }
+
     void SetCudaSharedExpert(bool v) {
         cudaSharedExpert = v;
     }
@@ -366,10 +395,11 @@ namespace fastllm {
         return threads;
     }
 
+    extern CPUInstructInfo cpuInstructInfo;
     extern void InitAMX();
     void EnableAMX(bool enable) {
-        enableAMX = enable;
-        if (enable) {
+        enableAMX = enable && cpuInstructInfo.hasAMX;
+        if (enableAMX) {
             InitAMX();
         }
     }
@@ -419,6 +449,7 @@ namespace fastllm {
         {DataType::INT4_PERCHANNEL, {"int4_perchannel"}}, {DataType::FP8_E4M3_PERCHANNEL, {"fp8_e4m3_perchannel"}},
         {DataType::INT4_GROUP128, {"int4_group128"}}, {DataType::INT8_PERCHANNEL, {"int8_perchannel"}},
         {DataType::NVFP4_BLOCK_16, {"nvfp4_block_16"}},
+        {DataType::NVFP4_BLOCK_16_E8M0, {"nvfp4_block_16_e8m0"}},
         {DataType::INF_INT8_PERCHANNEL, {"inf_int8_perchannel"}}, {DataType::INF_INT8_GROUP128, {"inf_int8_group128"}},
         {DataType::DATA_AUTO_NONE, {"data_auto_none"}}, {DataType::DATA_AUTO_LINEAR, {"data_auto_linear"}},
         {DataType::DATA_AUTO_EMBEDDING, {"data_auto_embedding"}}, {DataType::DATA_AUTO_CONV, {"data_auto_conv"}}
@@ -434,6 +465,52 @@ namespace fastllm {
         }
     }
 
+    size_t GetNVFP4WeightBytes(size_t rows, size_t columns) {
+        return rows * ((columns + 1) / 2);
+    }
+
+    size_t GetNVFP4ScaleBytes(size_t rows, size_t columns, int blockK, int blockM) {
+        if (rows == 0 || columns == 0 || blockK <= 0 || blockM <= 0) {
+            return 0;
+        }
+        return ((rows - 1) / blockK + 1) * ((columns - 1) / blockM + 1);
+    }
+
+    size_t GetNVFP4StorageBytes(size_t rows, size_t columns, int blockK, int blockM) {
+        return GetNVFP4WeightBytes(rows, columns) + GetNVFP4ScaleBytes(rows, columns, blockK, blockM);
+    }
+
+    float NVFP4E8M0ScaleToFloat(uint8_t v) {
+        uint32_t bits = v == 0 ? 0x00400000u : ((uint32_t)v << 23);
+        float ret;
+        memcpy(&ret, &bits, sizeof(ret));
+        return ret;
+    }
+
+    uint8_t *GetNVFP4ScaleData(Data &data) {
+        if (data.dataType != DataType::NVFP4 || data.dims.size() != 2 ||
+            data.blockK <= 0 || data.blockM <= 0 || !data.scales.empty()) {
+            return nullptr;
+        }
+        uint64_t weightBytes = GetNVFP4WeightBytes(data.dims[0], data.dims[1]);
+        if (data.cpuData == nullptr || data.expansionBytes < weightBytes + GetNVFP4ScaleBytes(data.dims[0], data.dims[1], data.blockK, data.blockM)) {
+            return nullptr;
+        }
+        return data.cpuData + weightBytes;
+    }
+
+    const uint8_t *GetNVFP4ScaleData(const Data &data) {
+        if (data.dataType != DataType::NVFP4 || data.dims.size() != 2 ||
+            data.blockK <= 0 || data.blockM <= 0 || !data.scales.empty()) {
+            return nullptr;
+        }
+        uint64_t weightBytes = GetNVFP4WeightBytes(data.dims[0], data.dims[1]);
+        if (data.cpuData == nullptr || data.expansionBytes < weightBytes + GetNVFP4ScaleBytes(data.dims[0], data.dims[1], data.blockK, data.blockM)) {
+            return nullptr;
+        }
+        return data.cpuData + weightBytes;
+    }
+
     size_t GetDataBytes(DataType type, size_t rows, size_t columns) {
         if (type == DataType::FLOAT32) {
             return rows * columns * sizeof(float);
@@ -441,7 +518,7 @@ namespace fastllm {
             return rows * columns * sizeof(uint16_t);
         } else if (type == DataType::INT4_NOZERO || type == DataType::INT4 || type == DataType::INT4_GROUP ||
                    type == DataType::NVFP4) {
-            return rows * (columns / 2);
+            return type == DataType::NVFP4 ? GetNVFP4WeightBytes(rows, columns) : rows * (columns / 2);
         } else if (type == DataType::INT8) {
             return rows * columns;
         } else if (type == DataType::FP8_E4M3_BLOCK_128) {
@@ -452,6 +529,9 @@ namespace fastllm {
         } else if (type == DataType::NVFP4_BLOCK_16) {
             int blocks = (columns - 1) / 16 + 1;
             return rows * blocks * (8 + sizeof(float));
+        } else if (type == DataType::NVFP4_BLOCK_16_E8M0) {
+            int blocks = (columns - 1) / 16 + 1;
+            return rows * blocks * (8 + sizeof(uint8_t));
         } else if (type == DataType::FP8_E4M3) {
             return rows * columns * sizeof(uint8_t);
         } else if (type == DataType::INT4_PERCHANNEL) {
@@ -1091,6 +1171,21 @@ namespace fastllm {
             int groupCnt, int blockK, int blockM) {
         auto &data = *this;
         data.weightType = weightType;
+        if (dataType == oriDataType &&
+            (dataType == DataType::NVFP4 || dataType == DataType::NVFP4_BLOCK_16 ||
+             dataType == DataType::NVFP4_BLOCK_16_E8M0)) {
+            this->blockK = blockK;
+            this->blockM = blockM;
+            if (dataType == DataType::NVFP4) {
+                this->scales.clear();
+            }
+            data.UpdateUnitSize();
+            data.Allocate(false);
+            if (oriData != nullptr) {
+                memcpy(data.cpuData, oriData, data.GetBytes());
+            }
+            return;
+        }
         data.UpdateUnitSize();
         data.Allocate();
         if (dataType == oriDataType) {
@@ -1115,8 +1210,13 @@ namespace fastllm {
             } else if (dataType == DataType::FP8_E4M3 || dataType == DataType::NVFP4) {
                 this->blockK = blockK;
                 this->blockM = blockM;
-                int ks = (this->dims[0] - 1) / this->blockK + 1;
-                int ms = (this->dims[1] - 1) / this->blockM + 1;
+                int rows = 1;
+                for (int i = 0; i + 1 < (int)this->dims.size(); i++) {
+                    rows *= this->dims[i];
+                }
+                int cols = this->dims.back();
+                int ks = (rows - 1) / this->blockK + 1;
+                int ms = (cols - 1) / this->blockM + 1;
                 data.scales.resize(ks * ms);
                 memcpy(data.scales.data(), oriScales, ks * ms * sizeof(float));
             }
@@ -1135,6 +1235,14 @@ namespace fastllm {
             int len = data.Count(0);
             for (int i = 0; i < len; i++) {
                 a[i] = float_to_half(b[i]);
+            }
+        } else if (oriDataType == DataType::FLOAT32
+                && dataType == DataType::BFLOAT16) {
+            uint16_t *a = (uint16_t*)data.cpuData;
+            float *b = (float*)oriData;
+            int len = data.Count(0);
+            for (int i = 0; i < len; i++) {
+                a[i] = ((uint32_t*)&b[i])[0] >> 16;
             }
         } else if ((oriDataType == DataType::FLOAT32 || oriDataType == DataType::BFLOAT16)
                 && dataType == DataType::INT4_GROUP) {
@@ -1304,6 +1412,10 @@ namespace fastllm {
         } else if (this->dataType == DataType::NVFP4) {
             this->unitSize = 1;
             this->unitSizeDiv = 2;
+        } else if (this->dataType == DataType::NVFP4_BLOCK_16 ||
+                   this->dataType == DataType::NVFP4_BLOCK_16_E8M0) {
+            this->unitSize = 1;
+            this->unitSizeDiv = 1;
         } else if (this->dataType == DataType::INT4 
                 || this->dataType == DataType::INT4_NOZERO
                 || this->dataType == DataType::INT4_GROUP) {
@@ -1325,7 +1437,15 @@ namespace fastllm {
             this->unitSizeDiv = 1;
         }
 
-        this->expansionBytes = (this->expansionSize * this->unitSize - 1) / this->unitSizeDiv + 1;
+        if ((this->dataType == DataType::NVFP4_BLOCK_16 ||
+             this->dataType == DataType::NVFP4_BLOCK_16_E8M0) && this->dims.size() == 2) {
+            this->expansionBytes = GetDataBytes(this->dataType, this->dims[0], this->dims[1]);
+        } else if (this->dataType == DataType::NVFP4 && this->dims.size() == 2 &&
+            this->blockK > 0 && this->blockM > 0 && this->scales.empty()) {
+            this->expansionBytes = GetNVFP4StorageBytes(this->dims[0], this->dims[1], this->blockK, this->blockM);
+        } else {
+            this->expansionBytes = (this->expansionSize * this->unitSize - 1) / this->unitSizeDiv + 1;
+        }
     }
 
     void Data::Resize(const std::vector<int> &dims) {
@@ -1532,6 +1652,10 @@ namespace fastllm {
         if (this->dataType == DataType::DATA_GGUF_FORMAT) {
             return ggml_nbytes((ggml_tensor*)this->ggmlTensor);
         }
+        if (this->dataType == DataType::NVFP4 && this->dims.size() == 2 &&
+            this->blockK > 0 && this->blockM > 0 && this->scales.empty()) {
+            return GetNVFP4StorageBytes(this->dims[0], this->dims[1], this->blockK, this->blockM);
+        }
         if (this->dataType >= 1000 && this->dataType < DataType::DATA_GGUF_FORMAT 
             && this->dims.size() == 2) {
             return GetDataBytes(this->dataType, this->dims[0], this->dims[1]);
@@ -1541,7 +1665,16 @@ namespace fastllm {
 
     void Data::MallocSpace(uint64_t size, bool zero) {
         this->expansionSize = size;
-        this->expansionBytes = (size * this->unitSize - 1) / this->unitSizeDiv + 1;
+        if ((this->dataType == DataType::NVFP4_BLOCK_16 ||
+             this->dataType == DataType::NVFP4_BLOCK_16_E8M0) && this->dims.size() == 2) {
+            this->expansionBytes = GetDataBytes(this->dataType, this->dims[0], this->dims[1]);
+        } else if (this->dataType == DataType::NVFP4 && this->dims.size() == 2 &&
+            this->blockK > 0 && this->blockM > 0 && this->scales.empty() &&
+            size == this->Count(0)) {
+            this->expansionBytes = GetNVFP4StorageBytes(this->dims[0], this->dims[1], this->blockK, this->blockM);
+        } else {
+            this->expansionBytes = (size * this->unitSize - 1) / this->unitSizeDiv + 1;
+        }
         if (this->dataDevice == DataDevice::CPU) {
             this->cpuData = new uint8_t[this->expansionBytes];
             if (zero) {
@@ -1577,7 +1710,7 @@ namespace fastllm {
             return;
         this->expansionSize = 0;
         this->expansionBytes = 0;
-        if (this->dataDevice == DataDevice::CPU) {
+        if (this->cpuData != nullptr) {
 #ifdef USE_MMAP
             if (this->name.empty())
                 delete[] this->cpuData;
@@ -1585,18 +1718,17 @@ namespace fastllm {
             delete[] this->cpuData;
 #endif
             this->cpuData = nullptr;
-        } else if (this->dataDevice == DataDevice::CUDA) {
+        }
 #ifdef USE_CUDA
+        if (this->cudaData != nullptr) {
             if (this->directMemory) {
                 FastllmCudaDirectFree(this->cudaData);
             } else {
                 FastllmCudaFree(this->cudaData);
             }
             this->cudaData = nullptr;
-#else
-            ErrorInFastLLM("Error: cuda is not supported.\n");
-#endif
         }
+#endif
     }
 
     void Data::Allocate() {
@@ -1708,7 +1840,7 @@ namespace fastllm {
                 int unitSize = this->unitSize;
                 FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)this->cudaData, input0Stride * unitSize,
                                             (uint8_t*)old, input1Stride * unitSize, this->dims[axis] * inner * unitSize, outer);
-                FastllmCudaFree(old);
+                CudaFreeForData(*this, old);
                 FastllmCudaClearBigBuffer();
 #else
                 ErrorInFastLLM("Error: cuda is not supported.\n");
@@ -2054,8 +2186,19 @@ namespace fastllm {
         // TODO: 这里先直接跳过了
         return;
 #endif
-        if (this->dataDevice == device &&
-            (this->dataDevice == DataDevice::CPU || deviceIds.size() == 0 || this->dataDeviceIds == deviceIds)) {
+        bool alreadyOnTarget = this->dataDevice == device &&
+            (this->dataDevice == DataDevice::CPU || deviceIds.size() == 0 || this->dataDeviceIds == deviceIds);
+#ifdef USE_CUDA
+        if (alreadyOnTarget && this->dataDevice == DataDevice::CUDA &&
+            this->cudaData != nullptr && deviceIds.size() > 0) {
+            int targetDevice = deviceIds.size() == 0 ? FastllmCudaGetDevice() : deviceIds[0];
+            int realDevice = GetPointerDeviceId(this->cudaData);
+            if (realDevice >= 0 && realDevice != targetDevice) {
+                alreadyOnTarget = false;
+            }
+        }
+#endif
+        if (alreadyOnTarget) {
             return;
         }
 
@@ -2072,23 +2215,46 @@ namespace fastllm {
                             needRealloc = (ptrDevice != destDevice);
                         }
                         if (needRealloc) {
-                            FastllmCudaFree(this->cudaData);
+                            CudaFreeForData(*this, this->cudaData);
                             this->cudaData = nullptr;
                         }
                     }
                     if (copyData) {
                         uint8_t *cpuData = this->cpuData;
+                        bool ownedCpuDataCopy = false;
 #ifdef USE_MMAP
-                        cpuData = new uint8_t[expansionBytes];
-                        memcpy(cpuData, this->cpuData, expansionBytes);
+                        if (this->cpuData != nullptr) {
+                            cpuData = new uint8_t[expansionBytes];
+                            memcpy(cpuData, this->cpuData, expansionBytes);
+                            ownedCpuDataCopy = true;
+                        }
 #endif
                         if (this->cudaData == nullptr) {
-                            this->cudaData = FastllmCudaMalloc(expansionBytes);
+                            this->cudaData = CudaMallocForData(*this, expansionBytes);
                         }
 
-                        FastllmCudaCopyFromHostToDevice(this->cudaData, cpuData, expansionBytes);
+                        if (cpuData != nullptr) {
+                            FastllmCudaCopyFromHostToDevice(this->cudaData, cpuData, expansionBytes);
+                        } else if (!this->numasData.empty() && this->dims.size() == 2) {
+                            int numaCnt = this->numasData.size();
+                            int k = this->dims[0], m = this->dims[1];
+                            int kPerNuma = k / numaCnt;
+                            size_t bytesPerRow = GetDataBytes(this->dataType, 1, m);
+                            if (this->dataType == DataType::DATA_GGUF_FORMAT) {
+                                bytesPerRow = GetDataBytes((DataType)((int)this->dataType + this->ggmlType), 1, m);
+                            }
+                            for (int i = 0; i < numaCnt; i++) {
+                                FastllmCudaCopyFromHostToDevice(
+                                    (uint8_t*)this->cudaData + (size_t)i * kPerNuma * bytesPerRow,
+                                    this->numasData[i], (size_t)kPerNuma * bytesPerRow);
+                            }
+                        } else {
+                            ErrorInFastLLM("ToDevice Error: no CPU data to copy to CUDA.");
+                        }
 #ifdef USE_MMAP
-                        delete[] cpuData;
+                        if (ownedCpuDataCopy) {
+                            delete[] cpuData;
+                        }
 #else
                         if (this->isModelWeight || this->isKVCache) {
                             delete[] this->cpuData;
@@ -2097,7 +2263,7 @@ namespace fastllm {
 #endif
                     } else {
                         if (this->cudaData == nullptr) {
-                            this->cudaData = FastllmCudaMalloc(expansionBytes);
+                            this->cudaData = CudaMallocForData(*this, expansionBytes);
                         }
                     }
                 }
@@ -2111,7 +2277,7 @@ namespace fastllm {
                     }
 
                     if (this->isModelWeight || this->isKVCache) {
-                        FastllmCudaFree(this->cudaData);
+                        CudaFreeForData(*this, this->cudaData);
                         this->cudaData = nullptr;
                     }
                 } else if (device == DataDevice::CUDA) {
@@ -2125,12 +2291,12 @@ namespace fastllm {
                     int destDevice = deviceIds.size() == 0 ? 0 : deviceIds[0];
                     if (sourceDevice != destDevice) {
                                         FastllmCudaSetDevice(destDevice);
-                                        void *newCudaData = FastllmCudaMalloc(expansionBytes);
+                                        void *newCudaData = CudaMallocForData(*this, expansionBytes);
                                         if (copyData) {
                                             FastllmCudaMemcpyBetweenDevices(destDevice, newCudaData, sourceDevice, this->cudaData, expansionBytes);
                                         }
                                         FastllmCudaSetDevice(sourceDevice);
-                                        FastllmCudaFree(this->cudaData);
+                                        CudaFreeForData(*this, this->cudaData);
                                         this->cudaData = newCudaData;
                                         FastllmCudaSetDevice(destDevice);
                     }
@@ -2236,8 +2402,6 @@ namespace fastllm {
 #endif
     }
 
-    extern CPUInstructInfo cpuInstructInfo;
-
     void Data::Repack() {
         if (this->IsRepacked || this->dataType != DATA_GGUF_FORMAT) {
             return;
@@ -2280,7 +2444,15 @@ namespace fastllm {
         } 
         uint64_t ret = 0;
         ret += sizeof(int) * 2;
-        if (this->dataType == FP8_E4M3 || this->dataType == NVFP4) {
+        bool compactNVFP4 = this->dataType == NVFP4 && this->scales.empty() &&
+                             this->dims.size() == 2 && this->blockK > 0 && this->blockM > 0;
+        if (this->dataType == NVFP4 && this->scales.empty() && !compactNVFP4) {
+            ErrorInFastLLM("ExportFastllmFormat Error: invalid compact NVFP4 metadata.");
+        }
+        if (compactNVFP4) {
+            ret += sizeof(int) * 3;
+            ret += this->GetBytes();
+        } else if (this->dataType == FP8_E4M3 || this->dataType == NVFP4) {
             ret += sizeof(int) * 3;
             ret += this->scales.size() * sizeof(float);
             ret += this->GetBytes();
@@ -2314,9 +2486,19 @@ namespace fastllm {
             writer.WriteBytes(this->cpuData, GetBytes());
             return;
         } 
-        writer.WriteInt(1); // 版本号
+        bool compactNVFP4 = this->dataType == NVFP4 && this->scales.empty() &&
+                             this->dims.size() == 2 && this->blockK > 0 && this->blockM > 0;
+        if (this->dataType == NVFP4 && this->scales.empty() && !compactNVFP4) {
+            ErrorInFastLLM("ExportFastllmFormat Error: invalid compact NVFP4 metadata.");
+        }
+        writer.WriteInt(compactNVFP4 ? 2 : 1); // 版本号
         writer.WriteInt((int)this->dataType);
-        if (this->dataType == FP8_E4M3 || this->dataType == NVFP4) {
+        if (compactNVFP4) {
+            writer.WriteInt(this->blockK);
+            writer.WriteInt(this->blockM);
+            writer.WriteInt((int)GetNVFP4ScaleBytes(this->dims[0], this->dims[1], this->blockK, this->blockM));
+            writer.WriteBytes(this->cpuData, this->GetBytes());
+        } else if (this->dataType == FP8_E4M3 || this->dataType == NVFP4) {
             writer.WriteInt(this->blockK);
             writer.WriteInt(this->blockM);
             writer.WriteInt((int)this->scales.size());
@@ -2427,6 +2609,22 @@ namespace fastllm {
             } else {
                 ErrorInFastLLM("CreateFromFastllmFormat Error: data type error.");
             }
+        } else if (version == 2) {
+            this->dataType = (DataType)reader.ReadInt();
+            if (this->dataType != NVFP4) {
+                ErrorInFastLLM("CreateFromFastllmFormat error: version 2 only supports NVFP4.");
+            }
+            this->blockK = reader.ReadInt();
+            this->blockM = reader.ReadInt();
+            int scaleLen = reader.ReadInt();
+            AssertInFastLLM(this->blockK > 0 && this->blockM > 0 && this->dims.size() == 2,
+                            "CreateFromFastllmFormat error: invalid compact NVFP4 metadata.");
+            this->scales.clear();
+            this->Resize(this->dims);
+            this->Allocate(false);
+            AssertInFastLLM(scaleLen == (int)GetNVFP4ScaleBytes(this->dims[0], this->dims[1], this->blockK, this->blockM),
+                            "CreateFromFastllmFormat error: NVFP4 scale length mismatch.");
+            reader.ReadBytes(this->cpuData, this->GetBytes());
         } else {
             ErrorInFastLLM("CreateFromFastllmFormat error: unsupport version " + std::to_string(version));
         }
@@ -2450,8 +2648,9 @@ namespace fastllm {
         } else if (this->dataType == DataType::FLOAT16) {
             return DataType::FLOAT32;
         } else if (this->dataType == DataType::NVFP4 ||
-                   this->dataType == DataType::NVFP4_BLOCK_16) {
-            return DataType::FLOAT32;
+                   this->dataType == DataType::NVFP4_BLOCK_16 ||
+                   this->dataType == DataType::NVFP4_BLOCK_16_E8M0) {
+            return batchSize > 31 ? DataType::BFLOAT16 : DataType::FLOAT32;
         } else if (this->dataType == DataType::INT4_PERCHANNEL ||
                     this->dataType == DataType::INT8_PERCHANNEL) {
             return DataType::INF_INT8_PERCHANNEL;
@@ -3462,6 +3661,77 @@ namespace fastllm {
         }, {}, {{"axis", axis}, {"repeatTimes", repeatTimes}});
     }
 
+    void Copy(const Data &input, Data &output) {
+        curExecutor->Run("Copy", {
+                {"input", (Data*)&input}, {"output", &output}
+        }, {}, {});
+    }
+
+    void DeepSeekV4HcPre(const Data &input, Data &hcFn, Data &hcScale, Data &hcBase,
+                         int hcMult, int sinkhornIters, float eps, float normEps,
+                         Data &output, Data &post, Data &comb) {
+        curExecutor->Run("DeepSeekV4HcPre", {
+                {"input", (Data*)&input}, {"hcFn", &hcFn}, {"hcScale", &hcScale}, {"hcBase", &hcBase},
+                {"output", &output}, {"post", &post}, {"comb", &comb}
+        }, {{"eps", eps}, {"normEps", normEps}}, {{"hcMult", hcMult}, {"sinkhornIters", sinkhornIters}});
+    }
+
+    void DeepSeekV4HcPost(const Data &input, const Data &residual, const Data &post, const Data &comb, Data &output) {
+        curExecutor->Run("DeepSeekV4HcPost", {
+                {"input", (Data*)&input}, {"residual", (Data*)&residual},
+                {"post", (Data*)&post}, {"comb", (Data*)&comb}, {"output", &output}
+        }, {}, {});
+    }
+
+    void ScaleQRatory(Data &q, float eps, int ropeDim, float ropeBase, int startPos,
+                      int originalSeqLen, float ropeFactor, int betaFast, int betaSlow) {
+        curExecutor->Run("ScaleQRatory", {
+                {"q", &q}
+        }, {{"eps", eps}, {"ropeBase", ropeBase}, {"ropeFactor", ropeFactor}},
+           {{"ropeDim", ropeDim}, {"startPos", startPos}, {"originalSeqLen", originalSeqLen},
+            {"betaFast", betaFast}, {"betaSlow", betaSlow}});
+    }
+
+    void DeepSeekV4RotaryQuant(Data &x, int ropeDim, float ropeBase, int startPos,
+                               int originalSeqLen, float ropeFactor, int betaFast, int betaSlow,
+                               int quantDim, int blockSize, int posStep) {
+        curExecutor->Run("DeepSeekV4RotaryQuant", {
+                {"input", &x}
+        }, {{"ropeBase", ropeBase}, {"ropeFactor", ropeFactor}},
+           {{"ropeDim", ropeDim}, {"startPos", startPos}, {"originalSeqLen", originalSeqLen},
+            {"betaFast", betaFast}, {"betaSlow", betaSlow}, {"quantDim", quantDim},
+            {"blockSize", blockSize}, {"posStep", posStep}});
+    }
+
+    void DeepSeekV4WoA(Data &o, Data &woA, int groups, int oRank, Data &output) {
+        curExecutor->Run("DeepSeekV4WoA", {
+                {"input", &o}, {"weight", &woA}, {"output", &output}
+        }, {}, {{"groups", groups}, {"oRank", oRank}});
+    }
+
+    void DeepSeekV4BuildCompressedKVFromRaw(const Data &kv, const Data &score,
+                                            Data &ape, Data &normWeight,
+                                            int rawTokenBase, int rawLen,
+                                            int blockStart, int blockCount,
+                                            int compressRatio, int headDim,
+                                            int ropeDim, float ropeBase,
+                                            float ropeFactor, int betaFast,
+                                            int betaSlow, int originalSeqLen,
+                                            bool overlap, bool preferCudaOutput,
+                                            Data &cache) {
+        curExecutor->Run("DeepSeekV4BuildCompressedKVFromRaw", {
+                {"kv", (Data*)&kv}, {"score", (Data*)&score},
+                {"ape", &ape}, {"normWeight", &normWeight}, {"cache", &cache}
+        }, {{"ropeBase", ropeBase}, {"ropeFactor", ropeFactor}},
+           {{"rawTokenBase", rawTokenBase}, {"rawLen", rawLen},
+            {"blockStart", blockStart}, {"blockCount", blockCount},
+            {"compressRatio", compressRatio}, {"headDim", headDim},
+            {"ropeDim", ropeDim}, {"betaFast", betaFast},
+            {"betaSlow", betaSlow}, {"originalSeqLen", originalSeqLen},
+            {"overlap", overlap ? 1 : 0},
+            {"preferCudaOutput", preferCudaOutput ? 1 : 0}});
+    }
+
     void Cat(const Data &input0, const Data &input1, int axis, Data &output) {
         curExecutor->Run("Cat", {
                 {"input0", (Data*)&input0}, {"input1", (Data*)&input1}, {"output", &output}
@@ -3707,8 +3977,19 @@ namespace fastllm {
 
     void RopeEncoding(Data &input, const Data &positionIds, int rotaryDim, float ropeTheta, float ropeScale) {
         curExecutor->Run("RopeEncoding", {
-                {"input", &input}, {"positionIds", (Data*)&positionIds}
+            {"input", &input}, {"positionIds", (Data*)&positionIds}
         }, {{"ropeTheta", ropeTheta}, {"ropeScale", ropeScale}}, {{"rotaryDim", rotaryDim}});
+    }
+
+    void Llama3RopeEncoding(Data &input, const Data &positionIds, int rotaryDim, float ropeTheta,
+                            float factor, float originalMaxPosition,
+                            float lowFreqFactor, float highFreqFactor) {
+        curExecutor->Run("Llama3RopeEncoding", {
+            {"input", &input}, {"positionIds", (Data*)&positionIds}
+        }, {{"ropeTheta", ropeTheta}, {"factor", factor},
+            {"originalMaxPosition", originalMaxPosition},
+            {"lowFreqFactor", lowFreqFactor}, {"highFreqFactor", highFreqFactor}},
+           {{"rotaryDim", rotaryDim}});
     }
 
     void Qwen35InterleavedRope(Data &input, const Data &positionIds, int rotaryDim,
@@ -3738,14 +4019,18 @@ namespace fastllm {
         Data &insertIndexs, Data &insertPositions,
         int q_heads, int k_heads, int head_dim,
         int rotaryDim, float eps, float ropeTheta, float ropeScale,
-        int pageLen, int batch, bool doQKNorm) {
-        curExecutor->Run("QKVRMSNormRopeSplitAppendPagedCache", {
+        int pageLen, int batch, bool doQKNorm, Data *lastPageLens) {
+        DataDict datas = {
                 {"qkv", &qkv}, {"qNormWeight", &qNormWeight}, {"kNormWeight", &kNormWeight},
                 {"positionIds", (Data*)&positionIds},
                 {"qOutput", &qOutput},
                 {"pagedKCacheData", &pagedKCacheData}, {"pagedVCacheData", &pagedVCacheData},
                 {"insertIndexs", &insertIndexs}, {"insertPositions", &insertPositions}
-        }, {{"eps", eps}, {"ropeTheta", ropeTheta}, {"ropeScale", ropeScale}},
+        };
+        if (lastPageLens != nullptr) {
+            datas["lastPageLens"] = lastPageLens;
+        }
+        curExecutor->Run("QKVRMSNormRopeSplitAppendPagedCache", datas, {{"eps", eps}, {"ropeTheta", ropeTheta}, {"ropeScale", ropeScale}},
            {{"q_heads", q_heads}, {"k_heads", k_heads}, {"head_dim", head_dim}, {"rotaryDim", rotaryDim}, {"pageLen", pageLen}, {"batch", batch}, {"doQKNorm", (int)doQKNorm}});
     }
 
@@ -4022,10 +4307,11 @@ namespace fastllm {
     // qSizes, pageSizes, pageIndexs, lastPageLens: 输出的参数
     void GeneratePagedBatchParams(const Data &q, const std::vector<Data*> &pastKeys, 
         int batch, Data &qSizes, Data &pageSizes, Data &pageIndexs, Data &lastPageLens,
-        const std::vector<int> &seqLens) {
+        const std::vector<int> &seqLens, bool lastPageLensOnDevice) {
         std::map<std::string, int> intParams = {
             {"batch", batch}, 
-            {"pastKeys___batch", (int)pastKeys.size()}
+            {"pastKeys___batch", (int)pastKeys.size()},
+            {"lastPageLensOnDevice", (int)lastPageLensOnDevice}
         };
         // 将 seqLens 编码到 intParams 中，供设备端实现使用
         intParams["seqLens___size"] = (int)seqLens.size();
@@ -4124,9 +4410,9 @@ namespace fastllm {
         curExecutor->PrintProfiler();
     }
 
-    void ApplyDeviceMap(const std::map <std::string, int> &deviceMap, int current, int total) {
-        if (deviceMap.size() == 0) {
-            return;
+    std::string SelectDeviceFromMap(const std::map <std::string, int> &deviceMap, int current, int total) {
+        if (deviceMap.size() == 0 || total <= 0) {
+            return "";
         }
         int sum = 0, cur = 0;
         for (auto &it : deviceMap) {
@@ -4140,6 +4426,14 @@ namespace fastllm {
                 curDevice = it.first;
                 break;
             }
+        }
+        return curDevice;
+    }
+
+    void ApplyDeviceMap(const std::map <std::string, int> &deviceMap, int current, int total) {
+        std::string curDevice = SelectDeviceFromMap(deviceMap, current, total);
+        if (curDevice.empty()) {
+            return;
         }
         curExecutor->SetFirstDevice(curDevice);
     }

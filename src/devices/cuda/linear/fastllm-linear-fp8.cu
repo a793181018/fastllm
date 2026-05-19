@@ -525,7 +525,7 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
     return true;
 }
 
-static void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         float *cudaScales;
         cudaError_t state = cudaSuccess;
@@ -806,7 +806,6 @@ __global__ void FastllmGemvBF16FP8E4M3Kernel1MultiRow(__nv_bfloat16 *A, uint8_t 
             for (int x = 0; x < PART; x++) C[st + k * x] = __float2bfloat16_rn(sdata[x][0] * magicScaleConstant + __bfloat162float(bias[st]));
         }
     }
-    __syncthreads();
 }
 
 void LaunchFastllmGemmBF16FP8E4M3(__nv_bfloat16 *input, uint8_t *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, float *scales, int n, int m, int k, int blockM, int blockK) {
@@ -1241,6 +1240,574 @@ __device__ __forceinline__ float FastllmCudaNVFP4E2M1ToFloat(uint8_t v) {
     return (v & 0x8) ? -value : value;
 }
 
+__device__ __forceinline__ float FastllmCudaNVFP4E8M0ToFloat(uint8_t v) {
+    uint32_t bits = v == 0 ? 0x00400000u : ((uint32_t)v << 23);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float FastllmCudaNVFP4MagicScale() {
+    return __uint_as_float(253u << 23);
+}
+
+__device__ __forceinline__ float FastllmCudaNVFP4PseudoBFloat16ToFloat(uint8_t v) {
+    uint32_t bits = ((uint32_t)(v & 0x8) << 28) | ((uint32_t)(v & 0x7) << 22);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float FastllmCudaNVFP4E8M0ToMagicScale(uint8_t v) {
+    uint32_t exp = (uint32_t)v + 126u;
+    exp = exp >= 255u ? 255u : exp;
+    return __uint_as_float(exp << 23);
+}
+
+__device__ __forceinline__ float FastllmCudaNVFP4ValueToFloat(float value) {
+    return value;
+}
+
+__device__ __forceinline__ float FastllmCudaNVFP4ValueToFloat(half value) {
+    return __half2float(value);
+}
+
+__device__ __forceinline__ float FastllmCudaNVFP4ValueToFloat(__nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
+template <typename T>
+__device__ __forceinline__ T FastllmCudaNVFP4FloatToValue(float value);
+
+template <>
+__device__ __forceinline__ float FastllmCudaNVFP4FloatToValue<float>(float value) {
+    return value;
+}
+
+template <>
+__device__ __forceinline__ half FastllmCudaNVFP4FloatToValue<half>(float value) {
+    return __float2half_rn(value);
+}
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 FastllmCudaNVFP4FloatToValue<__nv_bfloat16>(float value) {
+    return __float2bfloat16_rn(value);
+}
+
+template <typename BiasT>
+__device__ __forceinline__ float FastllmCudaNVFP4BiasValue(BiasT *bias, int idx) {
+    return bias == nullptr ? 0.0f : FastllmCudaNVFP4ValueToFloat(bias[idx]);
+}
+
+static inline bool FastllmCudaNVFP4UseGemv(int n) {
+    return n < 32;
+}
+
+template <int THREAD_PER_BLOCK, int PART, typename InputT, typename OutputT, typename BiasT>
+__global__ void FastllmGemvNVFP4Kernel1MultiRow(InputT *A, uint8_t *packedWeight, uint8_t *scaleBytes,
+                                                OutputT *C, BiasT *bias,
+                                                int m, int k, int blockK, int blockM,
+                                                int packedM, int scaleMs) {
+    __shared__ float sdata[PART][THREAD_PER_BLOCK];
+    unsigned int tid = threadIdx.x;
+    int row = blockIdx.x;
+
+#pragma unroll
+    for (int x = 0; x < PART; x++) sdata[x][tid] = 0.0f;
+
+    const uint8_t *rowData = packedWeight + (size_t)row * packedM;
+    const size_t scaleRowOffset = (size_t)(row / blockK) * scaleMs;
+    for (int i = tid * 4; i < m; i += THREAD_PER_BLOCK * 4) {
+        int scaleCol = i / blockM;
+        int remaining = min(4, m - i);
+        if (remaining == 4 && (scaleCol == (i + 3) / blockM)) {
+            uint8_t packed01 = rowData[i >> 1];
+            uint8_t packed23 = rowData[(i + 2) >> 1];
+            float w0 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed01 & 0xF);
+            float w1 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed01 >> 4);
+            float w2 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed23 & 0xF);
+            float w3 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed23 >> 4);
+            float scaleMagic = FastllmCudaNVFP4E8M0ToMagicScale(scaleBytes[scaleRowOffset + scaleCol]);
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                const InputT *inputRow = A + (size_t)x * m;
+                float blockSum = FastllmCudaNVFP4ValueToFloat(inputRow[i + 0]) * w0 +
+                                 FastllmCudaNVFP4ValueToFloat(inputRow[i + 1]) * w1 +
+                                 FastllmCudaNVFP4ValueToFloat(inputRow[i + 2]) * w2 +
+                                 FastllmCudaNVFP4ValueToFloat(inputRow[i + 3]) * w3;
+                sdata[x][tid] += blockSum * scaleMagic;
+            }
+        } else {
+            for (int j = 0; j < remaining; j++) {
+                int col = i + j;
+                uint8_t packed = rowData[col >> 1];
+                uint8_t fp4 = (col & 1) ? (packed >> 4) : (packed & 0xF);
+                float w = FastllmCudaNVFP4PseudoBFloat16ToFloat(fp4);
+                float scaleMagic = FastllmCudaNVFP4E8M0ToMagicScale(scaleBytes[scaleRowOffset + col / blockM]);
+#pragma unroll
+                for (int x = 0; x < PART; x++) {
+                    sdata[x][tid] += FastllmCudaNVFP4ValueToFloat(A[(size_t)x * m + col]) * w * scaleMagic;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (unsigned int s = THREAD_PER_BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                sdata[x][tid] += sdata[x][tid + s];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float biasValue = FastllmCudaNVFP4BiasValue(bias, row);
+#pragma unroll
+        for (int x = 0; x < PART; x++) {
+            C[row + (size_t)k * x] = FastllmCudaNVFP4FloatToValue<OutputT>(sdata[x][0] + biasValue);
+        }
+    }
+}
+
+template <int THREAD_PER_BLOCK, int PART, bool SCALE_E8M0, typename InputT, typename OutputT, typename BiasT>
+__global__ void FastllmGemvNVFP4Block16Kernel1MultiRow(InputT *A, uint8_t *B, OutputT *C,
+                                                       BiasT *bias, int m, int k, int perRow) {
+    __shared__ float sdata[PART][THREAD_PER_BLOCK];
+    unsigned int tid = threadIdx.x;
+    int row = blockIdx.x;
+
+#pragma unroll
+    for (int x = 0; x < PART; x++) sdata[x][tid] = 0.0f;
+
+    const uint8_t *rowData = B + (size_t)row * perRow;
+    const int blockBytes = SCALE_E8M0 ? 9 : (8 + (int)sizeof(float));
+    for (int i = tid * 4; i < m; i += THREAD_PER_BLOCK * 4) {
+        int block = i >> 4;
+        int blockStart = block * 16;
+        int blockEnd = min(blockStart + 16, m);
+        const uint8_t *blockData = rowData + block * blockBytes;
+        float scaleMagic = SCALE_E8M0 ? FastllmCudaNVFP4E8M0ToMagicScale(blockData[8])
+                                      : (*(float*)(blockData + 8)) * FastllmCudaNVFP4MagicScale();
+        int local = i - blockStart;
+        int remaining = min(4, blockEnd - i);
+        if (remaining == 4) {
+            uint8_t packed01 = blockData[local >> 1];
+            uint8_t packed23 = blockData[(local + 2) >> 1];
+            float w0 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed01 & 0xF);
+            float w1 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed01 >> 4);
+            float w2 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed23 & 0xF);
+            float w3 = FastllmCudaNVFP4PseudoBFloat16ToFloat(packed23 >> 4);
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                const InputT *inputRow = A + (size_t)x * m;
+                float blockSum = FastllmCudaNVFP4ValueToFloat(inputRow[i + 0]) * w0 +
+                                 FastllmCudaNVFP4ValueToFloat(inputRow[i + 1]) * w1 +
+                                 FastllmCudaNVFP4ValueToFloat(inputRow[i + 2]) * w2 +
+                                 FastllmCudaNVFP4ValueToFloat(inputRow[i + 3]) * w3;
+                sdata[x][tid] += blockSum * scaleMagic;
+            }
+        } else {
+            for (int j = 0; j < remaining; j++) {
+                int col = i + j;
+                int offset = col - blockStart;
+                uint8_t packed = blockData[offset >> 1];
+                uint8_t fp4 = (offset & 1) ? (packed >> 4) : (packed & 0xF);
+                float w = FastllmCudaNVFP4PseudoBFloat16ToFloat(fp4);
+#pragma unroll
+                for (int x = 0; x < PART; x++) {
+                    sdata[x][tid] += FastllmCudaNVFP4ValueToFloat(A[(size_t)x * m + col]) * w * scaleMagic;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (unsigned int s = THREAD_PER_BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                sdata[x][tid] += sdata[x][tid + s];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float biasValue = FastllmCudaNVFP4BiasValue(bias, row);
+#pragma unroll
+        for (int x = 0; x < PART; x++) {
+            C[row + (size_t)k * x] = FastllmCudaNVFP4FloatToValue<OutputT>(sdata[x][0] + biasValue);
+        }
+    }
+}
+
+template <typename InputT, typename OutputT, typename BiasT>
+static void LaunchFastllmGemmNVFP4(InputT *input, uint8_t *packedWeight, uint8_t *scaleBytes,
+                                   OutputT *output, BiasT *bias,
+                                   int n, int m, int k, int blockK, int blockM,
+                                   int packedM, int scaleMs) {
+#define FASTLLM_LAUNCH_NVFP4_GEMV(PART, IN, OUT) \
+    FastllmGemvNVFP4Kernel1MultiRow<64, PART> <<< k, 64 >>>(IN, packedWeight, scaleBytes, OUT, bias, m, k, blockK, blockM, packedM, scaleMs)
+    if (n == 1) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(1, input, output);
+    } else if (n == 2) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(2, input, output);
+    } else if (n == 3) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(3, input, output);
+    } else if (n == 4) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(4, input, output);
+    } else if (n == 5) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(5, input, output);
+    } else if (n == 6) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(6, input, output);
+    } else if (n == 7) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(7, input, output);
+    } else if (n == 8) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(8, input, output);
+    } else if (n == 9) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(9, input, output);
+    } else if (n == 10) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(10, input, output);
+    } else if (n == 11) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(11, input, output);
+    } else if (n == 12) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(12, input, output);
+    } else if (n == 13) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(13, input, output);
+    } else if (n == 14) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(14, input, output);
+    } else if (n == 15) {
+        FASTLLM_LAUNCH_NVFP4_GEMV(15, input, output);
+    } else {
+        int i = 0;
+        for (; i + 15 < n; i += 16) {
+            FASTLLM_LAUNCH_NVFP4_GEMV(16, input + (size_t)i * m, output + (size_t)i * k);
+        }
+        for (; i + 7 < n; i += 8) {
+            FASTLLM_LAUNCH_NVFP4_GEMV(8, input + (size_t)i * m, output + (size_t)i * k);
+        }
+        for (; i + 3 < n; i += 4) {
+            FASTLLM_LAUNCH_NVFP4_GEMV(4, input + (size_t)i * m, output + (size_t)i * k);
+        }
+        for (; i < n; i++) {
+            FASTLLM_LAUNCH_NVFP4_GEMV(1, input + (size_t)i * m, output + (size_t)i * k);
+        }
+    }
+#undef FASTLLM_LAUNCH_NVFP4_GEMV
+}
+
+template <bool SCALE_E8M0, typename InputT, typename OutputT, typename BiasT>
+static void LaunchFastllmGemmNVFP4Block16(InputT *input, uint8_t *weight, OutputT *output,
+                                          BiasT *bias, int n, int m, int k, int perRow) {
+#define FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(PART, IN, OUT) \
+    FastllmGemvNVFP4Block16Kernel1MultiRow<64, PART, SCALE_E8M0> <<< k, 64 >>>(IN, weight, OUT, bias, m, k, perRow)
+    if (n == 1) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(1, input, output);
+    } else if (n == 2) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(2, input, output);
+    } else if (n == 3) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(3, input, output);
+    } else if (n == 4) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(4, input, output);
+    } else if (n == 5) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(5, input, output);
+    } else if (n == 6) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(6, input, output);
+    } else if (n == 7) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(7, input, output);
+    } else if (n == 8) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(8, input, output);
+    } else if (n == 9) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(9, input, output);
+    } else if (n == 10) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(10, input, output);
+    } else if (n == 11) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(11, input, output);
+    } else if (n == 12) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(12, input, output);
+    } else if (n == 13) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(13, input, output);
+    } else if (n == 14) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(14, input, output);
+    } else if (n == 15) {
+        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(15, input, output);
+    } else {
+        int i = 0;
+        for (; i + 15 < n; i += 16) {
+            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(16, input + (size_t)i * m, output + (size_t)i * k);
+        }
+        for (; i + 7 < n; i += 8) {
+            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(8, input + (size_t)i * m, output + (size_t)i * k);
+        }
+        for (; i + 3 < n; i += 4) {
+            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(4, input + (size_t)i * m, output + (size_t)i * k);
+        }
+        for (; i < n; i++) {
+            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(1, input + (size_t)i * m, output + (size_t)i * k);
+        }
+    }
+#undef FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV
+}
+
+__global__ void FastllmCudaNVFP42HalfKernel(uint8_t *packedWeight, uint8_t *scaleBytes,
+                                            half *out, int rowOffset, int m,
+                                            int blockK, int blockM, int packedM, int scaleMs) {
+    int row = blockIdx.x;
+    int globalRow = rowOffset + row;
+    int tid = threadIdx.x;
+    uint8_t *rowData = packedWeight + (size_t)row * packedM;
+    half *rowOut = out + (size_t)row * m;
+    for (int i = tid; i < m; i += blockDim.x) {
+        size_t scaleIdx = (size_t)(globalRow / blockK) * scaleMs + i / blockM;
+        float scale = FastllmCudaNVFP4E8M0ToFloat(scaleBytes[scaleIdx]);
+        uint8_t packed = rowData[i >> 1];
+        uint8_t fp4 = (i & 1) ? (packed >> 4) : (packed & 0xF);
+        rowOut[i] = __float2half_rn(FastllmCudaNVFP4E2M1ToFloat(fp4) * scale);
+    }
+}
+
+__global__ void FastllmCudaNVFP42BFloat16Kernel(uint8_t *packedWeight, uint8_t *scaleBytes,
+                                                __nv_bfloat16 *out, int rowOffset, int m,
+                                                int blockK, int blockM, int packedM, int scaleMs) {
+    int row = blockIdx.x;
+    int globalRow = rowOffset + row;
+    int tid = threadIdx.x;
+    uint8_t *rowData = packedWeight + (size_t)row * packedM;
+    __nv_bfloat16 *rowOut = out + (size_t)row * m;
+    for (int i = tid; i < m; i += blockDim.x) {
+        size_t scaleIdx = (size_t)(globalRow / blockK) * scaleMs + i / blockM;
+        float scale = FastllmCudaNVFP4E8M0ToFloat(scaleBytes[scaleIdx]);
+        uint8_t packed = rowData[i >> 1];
+        uint8_t fp4 = (i & 1) ? (packed >> 4) : (packed & 0xF);
+        rowOut[i] = __float2bfloat16_rn(FastllmCudaNVFP4E2M1ToFloat(fp4) * scale);
+    }
+}
+
+static inline bool FastllmCudaNVFP4CheckCompact(const fastllm::Data &weight, int m, int k) {
+    if (!weight.scales.empty() || weight.blockK <= 0 || weight.blockM <= 0 || weight.dims.size() != 2) {
+        printf("Error: compact NVFP4 weight metadata is invalid.\n");
+        return false;
+    }
+    size_t expectBytes = fastllm::GetNVFP4StorageBytes(k, m, weight.blockK, weight.blockM);
+    if (weight.expansionBytes < expectBytes) {
+        printf("Error: compact NVFP4 weight bytes mismatch.\n");
+        return false;
+    }
+    return true;
+}
+
+bool FastllmCudaMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    if (!FastllmCudaNVFP4CheckCompact(weight, m, k)) {
+        throw("compact nvfp4 error");
+        exit(0);
+    }
+    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
+
+    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaInput = (float*)FastllmCudaPrepareInput(input);
+    float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
+
+    int packedM = (m + 1) / 2;
+    int scaleMs = (m - 1) / weight.blockM + 1;
+    uint8_t *packedWeight = (uint8_t*)weight.cudaData;
+    uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
+        LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBias,
+                               n, m, k, weight.blockK, weight.blockM, packedM, scaleMs);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+
+    auto fastllmCublasHandle = getFastllmCublasHandle();
+    half *cudaFp16Input = (half *) FastllmCudaMalloc((size_t)n * m * sizeof(half));
+    half *cudaFp16Output = (half *) FastllmCudaMalloc((size_t)n * k * sizeof(half));
+
+    size_t wsBytes = 0;
+    bool ownScratch = false;
+    half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
+    size_t bytesPerRow = (size_t)m * sizeof(half);
+    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+    int len = n * m;
+    int threadPerBlock = std::min(256, len);
+    FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaInput, cudaFp16Input, len);
+
+    const __half h_alpha = __float2half_rn(1.0f);
+    const __half h_beta = __float2half_rn(0.0f);
+    cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    int dequantThreads = std::min(256, m);
+
+    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+        int kc = std::min(maxRowsPerChunk, k - kOff);
+        FastllmCudaNVFP42HalfKernel <<< kc, dequantThreads >>>(
+            packedWeight + (size_t)kOff * packedM, scaleBytes, cudaFp16Weight,
+            kOff, m, weight.blockK, weight.blockM, packedM, scaleMs);
+
+        status = cublasGemmEx(fastllmCublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              kc, n, m,
+                              &h_alpha, cudaFp16Weight, AType,
+                              m, cudaFp16Input, BType,
+                              m, &h_beta,
+                              cudaFp16Output + kOff, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (MatMulFloatNVFP4).\n");
+            throw("cublas error");
+            exit(0);
+        }
+    }
+
+    len = n * k;
+    threadPerBlock = std::min(256, len);
+    FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp16Output, cudaOutput, len);
+    if (bias.dims.size() > 0) {
+        FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+    }
+
+    FastllmCudaFree(cudaFp16Input);
+    FastllmCudaFree(cudaFp16Output);
+    FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+    FastllmCudaFinishInput(input, cudaInput);
+    FastllmCudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
+bool FastllmCudaHalfMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    if (!FastllmCudaNVFP4CheckCompact(weight, m, k)) {
+        throw("compact nvfp4 error");
+        exit(0);
+    }
+    FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
+
+    half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
+    half *cudaInput = (half*)FastllmCudaPrepareInput(input);
+    half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
+
+    int packedM = (m + 1) / 2;
+    int scaleMs = (m - 1) / weight.blockM + 1;
+    uint8_t *packedWeight = (uint8_t*)weight.cudaData;
+    uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBiasData,
+                               n, m, k, weight.blockK, weight.blockM, packedM, scaleMs);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+
+    auto fastllmCublasHandle = getFastllmCublasHandle();
+    size_t wsBytes = 0;
+    bool ownScratch = false;
+    half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
+    size_t bytesPerRow = (size_t)m * sizeof(half);
+    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+    const __half h_alpha = __float2half_rn(1.0f);
+    const __half h_beta = __float2half_rn(0.0f);
+    cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    int dequantThreads = std::min(256, m);
+
+    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+        int kc = std::min(maxRowsPerChunk, k - kOff);
+        FastllmCudaNVFP42HalfKernel <<< kc, dequantThreads >>>(
+            packedWeight + (size_t)kOff * packedM, scaleBytes, cudaFp16Weight,
+            kOff, m, weight.blockK, weight.blockM, packedM, scaleMs);
+
+        status = cublasGemmEx(fastllmCublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              kc, n, m,
+                              &h_alpha, cudaFp16Weight, AType,
+                              m, cudaInput, BType,
+                              m, &h_beta,
+                              cudaOutput + kOff, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (HalfMatMulFloatNVFP4).\n");
+            throw("cublas error");
+            exit(0);
+        }
+    }
+
+    if (cudaBiasData != nullptr) {
+        FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+    }
+
+    FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+    FastllmCudaFinishInput(input, cudaInput);
+    FastllmCudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
+bool FastllmCudaBFloat16MatMulNVFP4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    if (!FastllmCudaNVFP4CheckCompact(weight, m, k)) {
+        throw("compact nvfp4 error");
+        exit(0);
+    }
+    FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
+
+    __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
+    __nv_bfloat16 *cudaInput = (__nv_bfloat16*)FastllmCudaPrepareInput(input);
+    __nv_bfloat16 *cudaOutput = (__nv_bfloat16*)FastllmCudaPrepareOutput(output);
+
+    int packedM = (m + 1) / 2;
+    int scaleMs = (m - 1) / weight.blockM + 1;
+    uint8_t *packedWeight = (uint8_t*)weight.cudaData;
+    uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBiasData,
+                               n, m, k, weight.blockK, weight.blockM, packedM, scaleMs);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+
+    auto fastllmCublasHandle = getFastllmCublasHandle();
+    size_t wsBytes = 0;
+    bool ownScratch = false;
+    __nv_bfloat16 *cudaBF16Weight = (__nv_bfloat16 *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(__nv_bfloat16), &wsBytes, &ownScratch);
+    size_t bytesPerRow = (size_t)m * sizeof(__nv_bfloat16);
+    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+    float h_alpha = 1.0f, h_beta = 0.0f;
+    cudaDataType_t AType = CUDA_R_16BF, BType = CUDA_R_16BF, CType = CUDA_R_16BF, ComputeType = CUDA_R_32F;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    int dequantThreads = std::min(256, m);
+
+    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+        int kc = std::min(maxRowsPerChunk, k - kOff);
+        FastllmCudaNVFP42BFloat16Kernel <<< kc, dequantThreads >>>(
+            packedWeight + (size_t)kOff * packedM, scaleBytes, cudaBF16Weight,
+            kOff, m, weight.blockK, weight.blockM, packedM, scaleMs);
+
+        status = cublasGemmEx(fastllmCublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              kc, n, m,
+                              &h_alpha, cudaBF16Weight, AType,
+                              m, cudaInput, BType,
+                              m, &h_beta,
+                              cudaOutput + kOff, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (BFloat16MatMulNVFP4).\n");
+            throw("cublas error");
+            exit(0);
+        }
+    }
+
+    if (cudaBiasData != nullptr) {
+        FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+    }
+
+    FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
+    FastllmCudaFinishInput(input, cudaInput);
+    FastllmCudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
 __global__ void FastllmCudaNVFP4Block162HalfKernel(uint8_t *a, half *b, int m, int perRow) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
@@ -1275,8 +1842,46 @@ __global__ void FastllmCudaNVFP4Block162BFloat16Kernel(uint8_t *a, __nv_bfloat16
     }
 }
 
+__global__ void FastllmCudaNVFP4Block16E8M02HalfKernel(uint8_t *a, half *b, int m, int perRow) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+
+    uint8_t *rowData = a + (size_t)row * perRow;
+    half *rowOut = b + (size_t)row * m;
+    for (int i = tid; i < m; i += blockDim.x) {
+        int block = i >> 4;
+        int offset = i & 15;
+        uint8_t *blockData = rowData + block * 9;
+        float scale = FastllmCudaNVFP4E8M0ToFloat(blockData[8]);
+        uint8_t packed = blockData[offset >> 1];
+        uint8_t fp4 = (offset & 1) ? (packed >> 4) : (packed & 0xF);
+        rowOut[i] = __float2half_rn(FastllmCudaNVFP4E2M1ToFloat(fp4) * scale);
+    }
+}
+
+__global__ void FastllmCudaNVFP4Block16E8M02BFloat16Kernel(uint8_t *a, __nv_bfloat16 *b, int m, int perRow) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+
+    uint8_t *rowData = a + (size_t)row * perRow;
+    __nv_bfloat16 *rowOut = b + (size_t)row * m;
+    for (int i = tid; i < m; i += blockDim.x) {
+        int block = i >> 4;
+        int offset = i & 15;
+        uint8_t *blockData = rowData + block * 9;
+        float scale = FastllmCudaNVFP4E8M0ToFloat(blockData[8]);
+        uint8_t packed = blockData[offset >> 1];
+        uint8_t fp4 = (offset & 1) ? (packed >> 4) : (packed & 0xF);
+        rowOut[i] = __float2bfloat16_rn(FastllmCudaNVFP4E2M1ToFloat(fp4) * scale);
+    }
+}
+
 static inline size_t FastllmCudaNVFP4Block16BytesPerRow(int m) {
     return (size_t)((m - 1) / 16 + 1) * (8 + sizeof(float));
+}
+
+static inline size_t FastllmCudaNVFP4Block16E8M0BytesPerRow(int m) {
+    return (size_t)((m - 1) / 16 + 1) * 9;
 }
 
 bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
@@ -1285,6 +1890,16 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
     float *cudaBiasData = (float*)weight.extraCudaData[0];
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
+
+    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16BytesPerRow(m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
+        LaunchFastllmGemmNVFP4Block16<false>(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
+                                             cudaBias, n, m, k, (int)packedBytesPerRow);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
 
     auto fastllmCublasHandle = getFastllmCublasHandle();
     half *cudaFp16Input = (half *) FastllmCudaMalloc((size_t)n * m * sizeof(half));
@@ -1300,7 +1915,6 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
     int threadPerBlock = std::min(256, len);
     FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaInput, cudaFp16Input, len);
 
-    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16BytesPerRow(m);
     const __half h_alpha = __float2half_rn(1.0f);
     const __half h_beta = __float2half_rn(0.0f);
     cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
@@ -1343,12 +1957,94 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
     return true;
 }
 
+bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
+
+    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaInput = (float*)FastllmCudaPrepareInput(input);
+    float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
+
+    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16E8M0BytesPerRow(m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
+        LaunchFastllmGemmNVFP4Block16<true>(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
+                                            cudaBias, n, m, k, (int)packedBytesPerRow);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+
+    auto fastllmCublasHandle = getFastllmCublasHandle();
+    half *cudaFp16Input = (half *) FastllmCudaMalloc((size_t)n * m * sizeof(half));
+    half *cudaFp16Output = (half *) FastllmCudaMalloc((size_t)n * k * sizeof(half));
+
+    size_t wsBytes = 0;
+    bool ownScratch = false;
+    half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
+    size_t bytesPerRow = (size_t)m * sizeof(half);
+    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+    int len = n * m;
+    int threadPerBlock = std::min(256, len);
+    FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaInput, cudaFp16Input, len);
+
+    const __half h_alpha = __float2half_rn(1.0f);
+    const __half h_beta = __float2half_rn(0.0f);
+    cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    int dequantThreads = std::min(256, m);
+
+    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+        int kc = std::min(maxRowsPerChunk, k - kOff);
+        FastllmCudaNVFP4Block16E8M02HalfKernel <<< kc, dequantThreads >>>(
+            (uint8_t*)weight.cudaData + (size_t)kOff * packedBytesPerRow,
+            cudaFp16Weight, m, packedBytesPerRow);
+
+        status = cublasGemmEx(fastllmCublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              kc, n, m,
+                              &h_alpha, cudaFp16Weight, AType,
+                              m, cudaFp16Input, BType,
+                              m, &h_beta,
+                              cudaFp16Output + kOff, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (MatMulFloatNVFP4Block16E8M0).\n");
+            throw("cublas error");
+            exit(0);
+        }
+    }
+
+    len = n * k;
+    threadPerBlock = std::min(256, len);
+    FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp16Output, cudaOutput, len);
+    if (bias.dims.size() > 0) {
+        FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+    }
+
+    FastllmCudaFree(cudaFp16Input);
+    FastllmCudaFree(cudaFp16Output);
+    FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+    FastllmCudaFinishInput(input, cudaInput);
+    FastllmCudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
 bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
     half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
     half *cudaInput = (half*)FastllmCudaPrepareInput(input);
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
+
+    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16BytesPerRow(m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        LaunchFastllmGemmNVFP4Block16<false>(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
+                                             cudaBiasData, n, m, k, (int)packedBytesPerRow);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
 
     auto fastllmCublasHandle = getFastllmCublasHandle();
     size_t wsBytes = 0;
@@ -1357,7 +2053,6 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm:
     size_t bytesPerRow = (size_t)m * sizeof(half);
     int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
 
-    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16BytesPerRow(m);
     const __half h_alpha = __float2half_rn(1.0f);
     const __half h_beta = __float2half_rn(0.0f);
     cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
@@ -1395,12 +2090,81 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm:
     return true;
 }
 
+bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
+
+    half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
+    half *cudaInput = (half*)FastllmCudaPrepareInput(input);
+    half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
+
+    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16E8M0BytesPerRow(m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        LaunchFastllmGemmNVFP4Block16<true>(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
+                                            cudaBiasData, n, m, k, (int)packedBytesPerRow);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+
+    auto fastllmCublasHandle = getFastllmCublasHandle();
+    size_t wsBytes = 0;
+    bool ownScratch = false;
+    half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
+    size_t bytesPerRow = (size_t)m * sizeof(half);
+    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+    const __half h_alpha = __float2half_rn(1.0f);
+    const __half h_beta = __float2half_rn(0.0f);
+    cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    int dequantThreads = std::min(256, m);
+
+    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+        int kc = std::min(maxRowsPerChunk, k - kOff);
+        FastllmCudaNVFP4Block16E8M02HalfKernel <<< kc, dequantThreads >>>(
+            (uint8_t*)weight.cudaData + (size_t)kOff * packedBytesPerRow,
+            cudaFp16Weight, m, packedBytesPerRow);
+
+        status = cublasGemmEx(fastllmCublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              kc, n, m,
+                              &h_alpha, cudaFp16Weight, AType,
+                              m, cudaInput, BType,
+                              m, &h_beta,
+                              cudaOutput + kOff, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (HalfMatMulFloatNVFP4Block16E8M0).\n");
+            throw("cublas error");
+            exit(0);
+        }
+    }
+
+    if (cudaBiasData != nullptr) {
+        FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+    }
+
+    FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+    FastllmCudaFinishInput(input, cudaInput);
+    FastllmCudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
 bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
     __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
     __nv_bfloat16 *cudaInput = (__nv_bfloat16*)FastllmCudaPrepareInput(input);
     __nv_bfloat16 *cudaOutput = (__nv_bfloat16*)FastllmCudaPrepareOutput(output);
+
+    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16BytesPerRow(m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        LaunchFastllmGemmNVFP4Block16<false>(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
+                                             cudaBiasData, n, m, k, (int)packedBytesPerRow);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
 
     auto fastllmCublasHandle = getFastllmCublasHandle();
     size_t wsBytes = 0;
@@ -1409,7 +2173,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     size_t bytesPerRow = (size_t)m * sizeof(__nv_bfloat16);
     int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
 
-    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16BytesPerRow(m);
     float h_alpha = 1.0f, h_beta = 0.0f;
     cudaDataType_t AType = CUDA_R_16BF, BType = CUDA_R_16BF, CType = CUDA_R_16BF, ComputeType = CUDA_R_32F;
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
@@ -1431,6 +2194,65 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
                               k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
         if (status != CUBLAS_STATUS_SUCCESS) {
             printf("Error: cublas error (BFloat16MatMulNVFP4Block16).\n");
+            throw("cublas error");
+            exit(0);
+        }
+    }
+
+    if (cudaBiasData != nullptr) {
+        FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+    }
+
+    FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
+    FastllmCudaFinishInput(input, cudaInput);
+    FastllmCudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
+bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
+
+    __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
+    __nv_bfloat16 *cudaInput = (__nv_bfloat16*)FastllmCudaPrepareInput(input);
+    __nv_bfloat16 *cudaOutput = (__nv_bfloat16*)FastllmCudaPrepareOutput(output);
+
+    const size_t packedBytesPerRow = FastllmCudaNVFP4Block16E8M0BytesPerRow(m);
+    if (FastllmCudaNVFP4UseGemv(n)) {
+        LaunchFastllmGemmNVFP4Block16<true>(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
+                                            cudaBiasData, n, m, k, (int)packedBytesPerRow);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+
+    auto fastllmCublasHandle = getFastllmCublasHandle();
+    size_t wsBytes = 0;
+    bool ownScratch = false;
+    __nv_bfloat16 *cudaBF16Weight = (__nv_bfloat16 *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(__nv_bfloat16), &wsBytes, &ownScratch);
+    size_t bytesPerRow = (size_t)m * sizeof(__nv_bfloat16);
+    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+
+    float h_alpha = 1.0f, h_beta = 0.0f;
+    cudaDataType_t AType = CUDA_R_16BF, BType = CUDA_R_16BF, CType = CUDA_R_16BF, ComputeType = CUDA_R_32F;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    int dequantThreads = std::min(256, m);
+
+    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
+        int kc = std::min(maxRowsPerChunk, k - kOff);
+        FastllmCudaNVFP4Block16E8M02BFloat16Kernel <<< kc, dequantThreads >>>(
+            (uint8_t*)weight.cudaData + (size_t)kOff * packedBytesPerRow,
+            cudaBF16Weight, m, packedBytesPerRow);
+
+        status = cublasGemmEx(fastllmCublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              kc, n, m,
+                              &h_alpha, cudaBF16Weight, AType,
+                              m, cudaInput, BType,
+                              m, &h_beta,
+                              cudaOutput + kOff, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (BFloat16MatMulNVFP4Block16E8M0).\n");
             throw("cublas error");
             exit(0);
         }

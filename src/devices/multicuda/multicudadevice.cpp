@@ -198,6 +198,14 @@ namespace fastllm {
         if (data.dataType == fastllm::DataType::FP8_E4M3) {
             unit = data.blockM;
         }
+        if (data.dataType == fastllm::DataType::NVFP4) {
+            if (data.blockK > 0) {
+                unit = LcmInt(unit, data.blockK);
+            }
+            if (data.blockM > 0) {
+                unit = LcmInt(unit, data.blockM);
+            }
+        }
         if (IsGGUFTensor(data)) {
             unit = LcmInt(unit, GetGGUFBlockSize(data));
         }
@@ -2512,7 +2520,7 @@ namespace fastllm {
                 *qSizes.multiDeviceDatas[device], *pageSizes.multiDeviceDatas[device],
                 *pageIndexs.multiDeviceDatas[device], *lastPageLens.multiDeviceDatas[device],
                 *output.multiDeviceDatas[device],
-                localQ->dims[0] / std::max(1, localKCache->dims[0]),
+                group,
                 scale, attentionType, inited, false
             );
         }
@@ -2567,6 +2575,7 @@ namespace fastllm {
                 qOutput,
                 (uint8_t*)pagedKCacheData.cudaData, (uint8_t*)pagedVCacheData.cudaData,
                 (int32_t*)insertIndexs.cudaData, (int32_t*)insertPositions.cudaData,
+                nullptr,
                 q_heads, k_heads, head_dim, rotateDim, eps, ropeTheta, ropeScale,
                 pageLen, pagedKCacheData.dataType, batch, doQKNorm
             );
@@ -2633,6 +2642,7 @@ namespace fastllm {
                 (uint8_t*)localVManager->cudaData,
                 (int32_t*)insertIndexs.multiDeviceDatas[device]->cudaData,
                 (int32_t*)insertPositions.multiDeviceDatas[device]->cudaData,
+                nullptr,
                 localQHeads, localKHeads, head_dim, rotateDim, eps, ropeTheta, ropeScale,
                 pageLen, localKManager->dataType, batch, doQKNorm
             );
@@ -3931,7 +3941,8 @@ auto st = std::chrono::system_clock::now();
 
             output->Resize(input->dims);
             output->Allocate();
-            DoCudaMergeMOE(*input, *output, *index, *score, *w1, *w2, *w3, curWeights.data(), nullptr, sharedScale, gateType);
+            DoCudaMergeMOE(*input, *output, *index, *score, *w1, *w2, *w3,
+                           curWeights.data(), nullptr, sharedScale, gateType, wBatch);
 
             if (deviceId == rootDeviceId) {
                 FastllmCudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
@@ -4151,17 +4162,17 @@ auto st = std::chrono::system_clock::now();
             CopyToMultiDevices(input, devices, false);
         }
 
-        if (index.IsTensorParallelReplicated()) {
-            index.ClearTensorParallelLayout();
-        }
-        if (score.IsTensorParallelReplicated()) {
-            score.ClearTensorParallelLayout();
-        }
         FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
-        index.ToDevice(DataDevice::CPU);
-        score.ToDevice(DataDevice::CPU);
-        ToDataType(index, DataType::INT32);
-        ToDataType(score, DataType::FLOAT32);
+        if (index.dataType != DataType::INT32) {
+            index.ToDevice(DataDevice::CPU);
+            ToDataType(index, DataType::INT32);
+        }
+        if (score.dataType != DataType::FLOAT32) {
+            score.ToDevice(DataDevice::CPU);
+            ToDataType(score, DataType::FLOAT32);
+        }
+        EnsureReplicatedMultiCudaTensor(index, devices, true);
+        EnsureReplicatedMultiCudaTensor(score, devices, true);
 
         CopyToMultiDevices(w1, devices, false);
         CopyToMultiDevices(w2, devices, false);
@@ -4188,7 +4199,8 @@ auto st = std::chrono::system_clock::now();
             if (specialId != "cpu") {
                 auto *op = new MultiCudaDoMergeMOEOp(
                     partOutput + output.GetBytes() * i,
-                    input.multiDeviceDatas[device], weights, &index, &score, 
+                    input.multiDeviceDatas[device], weights,
+                    index.multiDeviceDatas[device], score.multiDeviceDatas[device],
                     w1.multiDeviceDatas[device], w2.multiDeviceDatas[device], w3.multiDeviceDatas[device], 
                     wBatch, sharedScale, 
                     curOutput.multiDeviceDatas[device], rootDeviceId, device
@@ -4222,7 +4234,8 @@ auto st = std::chrono::system_clock::now();
                 }
                 MultiCudaCpuDoMergeMOEOp op(
                     cpuInputBuf.data(), partOutput + output.GetBytes() * i,
-                    input.multiDeviceDatas[device], weights, &index, &score, 
+                    input.multiDeviceDatas[device], weights,
+                    index.multiDeviceDatas[device], score.multiDeviceDatas[device],
                     w1.multiDeviceDatas[device], w2.multiDeviceDatas[device], w3.multiDeviceDatas[device], 
                     wBatch, sharedScale, 
                     curOutput.multiDeviceDatas[device], device);

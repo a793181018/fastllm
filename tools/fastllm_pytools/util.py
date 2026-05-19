@@ -1,6 +1,50 @@
 import argparse
 import os
 import sys
+import subprocess
+
+def _has_cuda_device() -> bool:
+    if os.path.exists("/dev/nvidia0") or os.path.isdir("/proc/driver/nvidia/gpus"):
+        return True
+    try:
+        return subprocess.run(["nvidia-smi", "-L"],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,
+                              timeout=8).returncode == 0
+    except Exception:
+        return False
+
+def _total_memory_gib() -> float:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024 / 1024
+    except Exception:
+        pass
+    return 0.0
+
+def _uses_cuda_device(device) -> bool:
+    if not device:
+        return False
+    return "cuda" in str(device).lower() or str(device).lower().startswith("cudapp=")
+
+def _is_moe_architecture(architecture: str, model_type: str = "", text_model_type: str = "") -> bool:
+    return (architecture in [
+        "DeepseekV3ForCausalLM",
+        "DeepseekV2ForCausalLM",
+        "DeepseekV4ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "Qwen3_5MoeForConditionalGeneration",
+        "MiniMaxM1ForCausalLM",
+        "MiniMaxText01ForCausalLM",
+        "HunYuanMoEV1ForCausalLM",
+        "Ernie4_5_MoeForCausalLM",
+        "PanguProMoEForCausalLM",
+        "Glm4MoeForCausalLM",
+        "Qwen3NextForCausalLM",
+        "MiniMaxM2ForCausalLM",
+    ] or model_type in ["deepseek_v4", "qwen3_5_moe"] or text_model_type == "qwen3_5_moe_text")
 
 def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description = des, add_help = add_help)
@@ -28,6 +72,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--tokens", type = int, default = -1, help = "设置总的token数量（用于计算paged cache的最大页数）")
     parser.add_argument("--page_size", type = int, default = 128, help = "设置paged cache每页的大小（token数）")
     parser.add_argument("--gpu_mem_ratio", type = float, default = 0.9, help = "GPU显存使用比例，如0.9表示使用90%%的显存")
+    parser.add_argument("--cuda_slab", type = int, default = 0, help = "CUDA模型权重slab大小（MB），0表示关闭")
     
     parser.add_argument('--custom', type = str, default = "", help = '指定描述自定义模型的python文件')
     parser.add_argument('--lora', type = str, default = "", help = '指定lora路径')
@@ -108,6 +153,7 @@ def make_normal_llm_model(args):
     config_path = os.path.join(args.path, "config.json")
     if (not(os.path.exists(config_path)) and args.ori != "" and os.path.exists(os.path.join(args.ori, "config.json"))):
         config_path = os.path.join(args.ori, "config.json")
+    is_moe_model = False
     if (os.path.exists(config_path)):
         try:
             import json
@@ -118,6 +164,27 @@ def make_normal_llm_model(args):
             text_model_type = ""
             if isinstance(config.get("text_config"), dict):
                 text_model_type = config["text_config"].get("model_type", "")
+            is_moe_model = _is_moe_architecture(architecture, model_type, text_model_type)
+
+            is_step3p5 = (architecture == 'Step3p5ForCausalLM' or
+                          model_type == 'step3p5' or
+                          text_model_type == 'step3p5')
+            if is_step3p5:
+                if (args.cache_history == ""):
+                    args.cache_history = "true"
+                if (args.moe_device == "" and not(args.device and args.device != "")):
+                    total_mem_gib = _total_memory_gib()
+                    can_hold_cpu_moe = total_mem_gib >= 220.0
+                    if (_has_cuda_device() and can_hold_cpu_moe):
+                        args.device = "cuda"
+                        args.moe_device = "cpu"
+                    else:
+                        args.device = "cpu"
+                        args.moe_device = "disk"
+                if (args.chunked_prefill_size <= 0):
+                    args.chunked_prefill_size = 128
+                if (args.tokens <= 0):
+                    args.tokens = 32768
 
             if (architecture == 'Qwen3ForCausalLM' or architecture == 'Qwen3MoeForCausalLM' or
                 architecture == 'DeepseekV4ForCausalLM' or model_type == 'deepseek_v4' or
@@ -126,21 +193,7 @@ def make_normal_llm_model(args):
                 architecture == 'Glm4MoeForCausalLM'):
                 if (args.enable_thinking == ""):
                     args.enable_thinking = "true"
-            if (architecture == 'DeepseekV3ForCausalLM' or 
-                architecture == 'DeepseekV2ForCausalLM' or 
-                architecture == 'DeepseekV4ForCausalLM' or 
-                model_type == 'deepseek_v4' or
-                architecture == 'Qwen3MoeForCausalLM' or 
-                architecture == 'Qwen3_5MoeForConditionalGeneration' or
-                model_type == 'qwen3_5_moe' or text_model_type == 'qwen3_5_moe_text' or
-                architecture == 'MiniMaxM1ForCausalLM' or 
-                architecture == 'MiniMaxText01ForCausalLM' or 
-                architecture == 'HunYuanMoEV1ForCausalLM' or 
-                architecture == 'Ernie4_5_MoeForCausalLM' or 
-                architecture == 'PanguProMoEForCausalLM' or
-                architecture == 'Glm4MoeForCausalLM' or 
-                architecture == 'Qwen3NextForCausalLM' or
-                architecture == 'MiniMaxM2ForCausalLM'):
+            if (is_moe_model):
                 if (args.cache_history == ""):
                     args.cache_history = "true"
                 if ((not(args.device and args.device != ""))):
@@ -205,11 +258,15 @@ def make_normal_llm_model(args):
         args.dtype = "float16"
     if (args.moe_device == ""):
         args.moe_device = args.device
+    if (args.moe_atype == "" and is_moe_model and args.dtype == "fp8_e4m3" and _uses_cuda_device(args.moe_device)):
+        args.moe_atype = "float16"
     if (args.device and args.device != ""):
         expanded = expand_cudapp_device(args.device)
         if expanded != args.device:
             print(f"[device] cudapp expand: {args.device} => {expanded}")
             args.device = expanded
+    if (args.moe_device and args.moe_device != ""):
+        args.moe_device = expand_cudapp_device(args.moe_device)
     from ftllm import llm
     if (args.device and args.device != ""):
         try:
@@ -245,6 +302,8 @@ def make_normal_llm_model(args):
         llm.set_page_size(args.page_size)
     if (hasattr(args, 'gpu_mem_ratio')):
         llm.set_gpu_mem_ratio(args.gpu_mem_ratio)
+    if (hasattr(args, 'cuda_slab')):
+        llm.set_cuda_slab(args.cuda_slab)
     graph = None
     if (args.custom != ""):
         import importlib.util

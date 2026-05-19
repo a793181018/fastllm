@@ -54,6 +54,7 @@ namespace fastllm {
 
     std::map <std::string, int> GetDeviceMap();
     std::map <std::string, int> GetMoeDeviceMap();
+    std::string SelectDeviceFromMap(const std::map <std::string, int> &deviceMap, int current, int total);
 
     Data *GetEmptyData();
     void PrintInstructionInfo();
@@ -66,6 +67,8 @@ namespace fastllm {
     bool GetLowMemMode();
     void SetCudaEmbedding(bool v);
     bool GetCudaEmbedding();
+    void SetCudaSlabMB(int mb);
+    int GetCudaSlabMB();
     int GetThreads();
     bool GetKVCacheInCPU();
     bool GetHistoryCacheInCPU();
@@ -263,7 +266,7 @@ namespace fastllm {
         INT2_GROUP = 11, // 不用zeroPoint的int2, floatValue = min + uint2Value * scale, 且使用分组量化
         BASE3_GROUP = 12, // 三元量化，-1 0 1
         INT32 = 13, // int32
-        NVFP4 = 14, // packed fp4 e2m1 + block scale (e8m0 decoded to float)
+        NVFP4 = 14, // packed fp4 e2m1 + compact e8m0 block scales
         INT32PARAM = 100, // int32的参数，这种类型的数据永远存在CPU上
         FP8_E4M3_BLOCK_128 = 1000, // fp8e4m3, block = 128
         AWQ_4BIT_128 = 1001, // awq, bits = 4, group = 128
@@ -272,6 +275,7 @@ namespace fastllm {
         INT4_GROUP128 = 1004, // int4, per group量化，group = 128
         INT8_PERCHANNEL = 1005, // int8, per channel量化
         NVFP4_BLOCK_16 = 1006, // packed fp4 e2m1, blockM = 16, inline float scale per block
+        NVFP4_BLOCK_16_E8M0 = 1007, // packed fp4 e2m1, blockM = 16, inline e8m0 scale per block
         INF_INT8_PERCHANNEL = 2000, // 推理用的int8, per channel量化
         INF_INT8_GROUP128 = 2001, // 推理用的int8, per group量化，group = 128
         DATA_GGUF_FORMAT = 9999, DATA_GGUF_FORMAT_END = 19999, // [DATA_GGUF_FORMAT, DATA_GGUF_FORMAT_END]之间为GGUF格式的数据，ggml_type = type - DATA_FFUF_FORMAT
@@ -281,6 +285,12 @@ namespace fastllm {
     std::string GetDataTypeName(DataType type);
 
     size_t GetDataBytes(DataType type, size_t rows, size_t columns);
+    size_t GetNVFP4WeightBytes(size_t rows, size_t columns);
+    size_t GetNVFP4ScaleBytes(size_t rows, size_t columns, int blockK, int blockM);
+    size_t GetNVFP4StorageBytes(size_t rows, size_t columns, int blockK, int blockM);
+    uint8_t *GetNVFP4ScaleData(Data &data);
+    const uint8_t *GetNVFP4ScaleData(const Data &data);
+    float NVFP4E8M0ScaleToFloat(uint8_t v);
 
     enum DataDevice {
         CPU = 0, CUDA = 1
@@ -292,6 +302,8 @@ namespace fastllm {
         uint64_t bytes = 0;
         DataType sourceDataType = DataType::FLOAT32;
         std::vector <int> dims;
+        bool isScalePart = false;
+        uint64_t scaleOffset = 0;
     };
 
     enum WeightType {
@@ -872,6 +884,34 @@ namespace fastllm {
 
     void Repeat(const Data &input, int axis, int repeatTimes, Data &output);
 
+    void Copy(const Data &input, Data &output);
+
+    void DeepSeekV4HcPre(const Data &input, Data &hcFn, Data &hcScale, Data &hcBase,
+                         int hcMult, int sinkhornIters, float eps, float normEps,
+                         Data &output, Data &post, Data &comb);
+
+    void DeepSeekV4HcPost(const Data &input, const Data &residual, const Data &post, const Data &comb, Data &output);
+
+    void ScaleQRatory(Data &q, float eps, int ropeDim, float ropeBase, int startPos,
+                      int originalSeqLen, float ropeFactor, int betaFast, int betaSlow);
+
+    void DeepSeekV4RotaryQuant(Data &x, int ropeDim, float ropeBase, int startPos,
+                               int originalSeqLen, float ropeFactor, int betaFast, int betaSlow,
+                               int quantDim, int blockSize, int posStep = 1);
+
+    void DeepSeekV4WoA(Data &o, Data &woA, int groups, int oRank, Data &output);
+
+    void DeepSeekV4BuildCompressedKVFromRaw(const Data &kv, const Data &score,
+                                            Data &ape, Data &normWeight,
+                                            int rawTokenBase, int rawLen,
+                                            int blockStart, int blockCount,
+                                            int compressRatio, int headDim,
+                                            int ropeDim, float ropeBase,
+                                            float ropeFactor, int betaFast,
+                                            int betaSlow, int originalSeqLen,
+                                            bool overlap, bool preferCudaOutput,
+                                            Data &cache);
+
     void Cat(const Data &input0, const Data &input1, int axis, Data &output);
 
     void Pad(const Data &input, int axis, int padSize, Data &output);
@@ -951,6 +991,10 @@ namespace fastllm {
 
     void RopeEncoding(Data &input, const Data &positionIds, int rotaryDim, float ropeTheta, float ropeScale); // RoPE encoding，直接用rope_theta和rope_scale计算，无需sin/cos缓存
 
+    void Llama3RopeEncoding(Data &input, const Data &positionIds, int rotaryDim, float ropeTheta,
+                            float factor, float originalMaxPosition,
+                            float lowFreqFactor, float highFreqFactor);
+
     void Qwen35InterleavedRope(Data &input, const Data &positionIds, int rotaryDim,
                                int sectionT, int sectionH, int sectionW,
                                float ropeTheta, float ropeScale); // Qwen3.5 interleaved MRoPE
@@ -974,7 +1018,7 @@ namespace fastllm {
         Data &insertIndexs, Data &insertPositions,
         int q_heads, int k_heads, int head_dim,
         int rotaryDim, float eps, float ropeTheta, float ropeScale,
-        int pageLen, int batch, bool doQKNorm = true);
+        int pageLen, int batch, bool doQKNorm = true, Data *lastPageLens = nullptr);
 
     void RepeatPenalty(Data &input, const Data &penalty, const Data &penaltyScale); // 重复惩罚
 
@@ -1059,7 +1103,7 @@ namespace fastllm {
     // seqLens: 可选，每个batch的seqLen（prefill时使用）。为空时每个batch的seqLen默认为1（decode）
     void GeneratePagedBatchParams(const Data &q, const std::vector<Data*> &pastKeys, 
         int batch, Data &qSizes, Data &pageSizes, Data &pageIndexs, Data &lastPageLens,
-        const std::vector<int> &seqLens = {});
+        const std::vector<int> &seqLens = {}, bool lastPageLensOnDevice = false);
 }
 
 #endif //TEST_FASTLLM_H

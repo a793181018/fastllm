@@ -11,6 +11,13 @@
 #endif
 
 namespace fastllm {
+    namespace {
+        static bool NeedRepeatPenalty(const GenerationConfig &config) {
+            float diff = config.repeat_penalty - 1.0f;
+            return diff > 1e-6f || diff < -1e-6f;
+        }
+    }
+
     struct LogitsDebugOptions {
         bool printLogits = false;
         std::string dumpPath;
@@ -43,34 +50,13 @@ namespace fastllm {
     }
 
     static void DumpLogitsIfNeeded(Data &logits) {
-        const std::string &path = LogitsDumpPath();
-        bool needDump = !path.empty();
         bool needPrint = ShouldPrintLogits();
-        if (!needDump && !needPrint) {
+        if (!needPrint) {
             return;
         }
         logits.ToDevice(DataDevice::CPU);
         float *p = (float*)logits.cpuData;
         uint64_t count = logits.Count(0);
-        if (needPrint) {
-            printf("[fastllm-dsv4-logits] count=%llu\n", (unsigned long long)count);
-            for (uint64_t i = 0; i < count; i++) {
-                printf("%.9g%c", p[i], (i + 1 == count) ? '\n' : ' ');
-            }
-            fflush(stdout);
-        }
-        if (needDump) {
-            std::ofstream ofs(path.c_str(), std::ios::app);
-            ofs << "count=" << count << "\n";
-            ofs << std::setprecision(9);
-            for (uint64_t i = 0; i < count; i++) {
-                if (i > 0) {
-                    ofs << ' ';
-                }
-                ofs << p[i];
-            }
-            ofs << "\n";
-        }
     }
 
     void LLMSamplingBlock (
@@ -110,7 +96,7 @@ namespace fastllm {
         Linear(*hiddenStates, *lmHeadWeight, *GetEmptyData(), logits);
         ToDataType(logits, DataType::FLOAT32);
 
-        bool allSimple = true, needLogits = false;
+        bool allSimple = true, needLogits = false, needRepeatPenalty = false;
         int maxTopK = 1;
         for (int b = 0; b < batch; b++) {
             if (!generationConfigs[b].IsSimpleGreedy()) {
@@ -120,6 +106,7 @@ namespace fastllm {
         }
         for (int b = 0; b < batch; b++) {
             needLogits |= generationConfigs[b].output_logits;
+            needRepeatPenalty |= NeedRepeatPenalty(generationConfigs[b]);
             maxTopK = std::max(maxTopK, generationConfigs[b].top_k);
         }
 
@@ -140,24 +127,26 @@ namespace fastllm {
                 topkData += topk.Count(2);
             }
         } else if (!needLogits) {
-            int maxTokenSetSize = 0;
-            for (int b = 0; b < batch; b++) {
-                maxTokenSetSize = std::max(maxTokenSetSize, (int)lastTokens.units[b].tokenSet.size());
-            }
-            std::vector<float> penaltyData(batch * maxTokenSetSize, -100.0f);
-            std::vector<float> penaltyScaleData(batch, 1.0f);
-            for (int b = 0; b < batch; b++) {
-                int curId = 0;
-                for (int i : lastTokens.units[b].tokenSet) {
-                    penaltyData[b * maxTokenSetSize + curId] = i;
-                    curId++;
+            if (needRepeatPenalty) {
+                int maxTokenSetSize = 0;
+                for (int b = 0; b < batch; b++) {
+                    maxTokenSetSize = std::max(maxTokenSetSize, (int)lastTokens.units[b].tokenSet.size());
                 }
-                penaltyScaleData[b] = generationConfigs[b].repeat_penalty;
+                std::vector<float> penaltyData(batch * maxTokenSetSize, -100.0f);
+                std::vector<float> penaltyScaleData(batch, 1.0f);
+                for (int b = 0; b < batch; b++) {
+                    int curId = 0;
+                    for (int i : lastTokens.units[b].tokenSet) {
+                        penaltyData[b * maxTokenSetSize + curId] = i;
+                        curId++;
+                    }
+                    penaltyScaleData[b] = generationConfigs[b].repeat_penalty;
+                }
+                Data penalty, penaltyScale;
+                penalty.CopyFrom(Data(DataType::FLOAT32, {batch, maxTokenSetSize}, penaltyData));
+                penaltyScale.CopyFrom(Data(DataType::FLOAT32, {batch}, penaltyScaleData));
+                RepeatPenalty(logits, penalty, penaltyScale);
             }
-            Data penalty, penaltyScale;
-            penalty.CopyFrom(Data(DataType::FLOAT32, {batch, maxTokenSetSize}, penaltyData));
-            penaltyScale.CopyFrom(Data(DataType::FLOAT32, {batch}, penaltyScaleData));
-            RepeatPenalty(logits, penalty, penaltyScale);
 #ifdef USE_CUDA
             if (logits.dataDevice == DataDevice::CUDA) {
                 int vocabSize = logits.dims.back();

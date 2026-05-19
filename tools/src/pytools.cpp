@@ -54,6 +54,10 @@ extern "C" {
         fastllm::SetCudaEmbedding(cuda_embedding);
     }
 
+    DLL_EXPORT void set_cuda_slab(int mb) {
+        fastllm::SetCudaSlabMB(mb);
+    }
+
     DLL_EXPORT void set_cuda_shared_expert(bool cuda_shared_expert) {
         fastllm::SetCudaSharedExpert(cuda_shared_expert);
     }
@@ -749,7 +753,7 @@ extern "C" {
 
     DLL_EXPORT void set_max_batch_llm_model(int modelId, int batch) {
         auto model = models.GetModel(modelId);
-        if (!model->canDoBatchForward) {
+        if (!model->canDoBatchForward && !model->canDoConcurrentForward) {
             batch = 1;
         }
         model->maxBatch = batch;
