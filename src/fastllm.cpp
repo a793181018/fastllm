@@ -4410,6 +4410,26 @@ namespace fastllm {
         curExecutor->PrintProfiler();
     }
 
+    void EnableDetailedProfiler(bool enable) {
+        curExecutor->EnableDetailedProfiler(enable);
+    }
+
+    bool IsDetailedProfilerEnabled() {
+        return curExecutor->IsDetailedProfilerEnabled();
+    }
+
+    std::map<std::string, double> GetDetailedProfilerResults() {
+        return curExecutor->GetDetailedProfilerResults();
+    }
+
+    void SetCurrentLayer(int layer) {
+        curExecutor->SetCurrentLayer(layer);
+    }
+
+    void SetCurrentChunk(int chunk) {
+        curExecutor->SetCurrentChunk(chunk);
+    }
+
     std::string SelectDeviceFromMap(const std::map <std::string, int> &deviceMap, int current, int total) {
         if (deviceMap.size() == 0 || total <= 0) {
             return "";

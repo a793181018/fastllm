@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "polaris-knowledge": {
+      "command": "/home/heipi/DiskNvme/GitProject/Polaris/src-tauri/target/release/polaris-knowledge-mcp",
+      "args": [
+        "/home/heipi/.config/com.polaris.app",
+        "/home/heipi/DiskNvme/GitProject/fastllm"
+      ]
+    },
+    "polaris-requirements": {
+      "command": "/home/heipi/DiskNvme/GitProject/Polaris/src-tauri/target/release/polaris-requirements-mcp",
+      "args": [
+        "/home/heipi/.config/com.polaris.app",
+        "/home/heipi/DiskNvme/GitProject/fastllm"
+      ]
+    },
+    "polaris-scheduler": {
+      "command": "/home/heipi/DiskNvme/GitProject/Polaris/src-tauri/target/release/polaris-scheduler-mcp",
+      "args": [
+        "/home/heipi/.config/com.polaris.app",
+        "/home/heipi/DiskNvme/GitProject/fastllm"
+      ]
+    },
+    "polaris-todo": {
+      "command": "/home/heipi/DiskNvme/GitProject/Polaris/src-tauri/target/release/polaris-todo-mcp",
+      "args": [
+        "/home/heipi/.config/com.polaris.app",
+        "/home/heipi/DiskNvme/GitProject/fastllm"
+      ]
+    }
+  }
+}

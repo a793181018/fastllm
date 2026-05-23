@@ -127,12 +127,37 @@ namespace fastllm {
         return this->devices[0]->CanRun(opType, datas, floatParams, intParams);
     }
 
+    // 向多维度 profiler map 中累加时间
+    static void AddDetailedTime(std::map<std::string, double> &m, const std::string &key, double t) {
+        m[key] += t;
+    }
+
+    // 生成层级 key: "L{layer}.{opType}"，若 layer 无效则返回空
+    static std::string LayerKey(int layer, const std::string &opType) {
+        if (layer < 0) return "";
+        return "L" + std::to_string(layer) + "." + opType;
+    }
+
+    // 生成 chunk key: "C{chunk}.{suffix}"，若 chunk 无效则返回空
+    static std::string ChunkKey(int chunk, const std::string &suffix) {
+        if (chunk < 0) return "";
+        return "C" + std::to_string(chunk) + "." + suffix;
+    }
+
+    // 生成设备 key: "{devType}:{id}.{opType}"
+    static std::string DevKey(BaseDevice *device, const std::string &opType) {
+        if (!device || device->deviceIds.empty()) return "";
+        return device->deviceType + ":" + std::to_string(device->deviceIds[0]) + "." + opType;
+    }
+
     void Executor::Run(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
                        const fastllm::IntDict &intParams) {
+        if (detailedProfilerEnabled) {
+            ForceDeviceSync();
+        }
         auto st = std::chrono::system_clock::now();
         bool lockInCPU = false;
         if (GetKVCacheInCPU() || GetHistoryCacheInCPU()) {
-            // 暂时只有kvcache可能lock在CPU上
             for (auto &it: datas) {
                 if (intParams.find(it.first + "___batch") != intParams.end()) {
                     int batch = intParams.find(it.first + "___batch")->second;
@@ -146,11 +171,15 @@ namespace fastllm {
         }
 
         bool run = false;
+        BaseDevice *usedDevice = nullptr;
+
+        // ── 阶段1: dispatch ──
         for (auto device: devices) {
             if (lockInCPU && device->deviceType != "cpu") {
                 continue;
             }
             if (device->CanRun(opType, datas, floatParams, intParams)) {
+                usedDevice = device;
 #ifdef USE_CUDA
                 if (device->deviceType == "cuda" && device->deviceIds.size() > 0) {
                     FastllmCudaSetDevice(device->deviceIds[0]);
@@ -162,48 +191,116 @@ namespace fastllm {
                     }
                 }
 #endif
-                bool intParamsSize = intParams.size();
-                for (auto &it: datas) {
-                    if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
-                        int batch = intParams.find(it.first + "___batch")->second;
-                        if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
-                            if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "tfacc" || device->deviceType == "disk") && 
-                                ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
-                                continue;
-                            }
-                            if ((device->deviceType == "cuda" || device->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
-                                continue;
-                            }
-                        }
-                        if ((it.first == "biass") && !((Data**)it.second)[2]) {
-                            continue;
-                        }
-                        for (int i = 0; i < batch; i++) {
-                            if (((Data**)it.second)[i]) {
-                                ((Data**)it.second)[i]->ToDevice((void *) device);
-                            }
-                        }
-                    } else {
-                        if (it.second) {
-                            bool copyData = true;
-                            if (it.first == "output") {
-                                copyData = false;
-                            } else if (opType == "SelectExpert" && (it.first == "index" || it.first == "score")) {
-                                copyData = false;
-                            }
-                            it.second->ToDevice((void *) device, copyData);
-                        }
-                    }
-                }
-                device->Reshape(opType, datas, floatParams, intParams);
-                device->Run(opType, datas, floatParams, intParams);
-                run = true;
                 break;
             }
         }
+
+        if (!usedDevice) {
+            ErrorInFastLLM("Can't run " + opType + " in any device.");
+        }
+
+        auto afterDispatch = std::chrono::system_clock::now();
+
+        // ── 阶段2: IO (ToDevice) ──
+        bool intParamsSize = intParams.size();
+        for (auto &it: datas) {
+            if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
+                int batch = intParams.find(it.first + "___batch")->second;
+                if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
+                    if ((usedDevice->deviceType == "cpu" || usedDevice->deviceType == "numa" || usedDevice->deviceType == "tfacc" || usedDevice->deviceType == "disk") &&
+                        ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
+                        continue;
+                    }
+                    if ((usedDevice->deviceType == "cuda" || usedDevice->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
+                        continue;
+                    }
+                }
+                if ((it.first == "biass") && !((Data**)it.second)[2]) {
+                    continue;
+                }
+                for (int i = 0; i < batch; i++) {
+                    if (((Data**)it.second)[i]) {
+                        ((Data**)it.second)[i]->ToDevice((void *) usedDevice);
+                    }
+                }
+            } else {
+                if (it.second) {
+                    bool copyData = true;
+                    if (it.first == "output") {
+                        copyData = false;
+                    } else if (opType == "SelectExpert" && (it.first == "index" || it.first == "score")) {
+                        copyData = false;
+                    }
+                    it.second->ToDevice((void *) usedDevice, copyData);
+                }
+            }
+        }
+        auto afterIO = std::chrono::system_clock::now();
+
+        // ── 阶段3: prep (Reshape) ──
+        usedDevice->Reshape(opType, datas, floatParams, intParams);
+        auto afterPrep = std::chrono::system_clock::now();
+
+        // ── 阶段4: kernel ──
+        usedDevice->Run(opType, datas, floatParams, intParams);
+        auto afterKernel = std::chrono::system_clock::now();
+        run = true;
+
         if (!run) {
             ErrorInFastLLM("Can't run " + opType + " in any device.");
         }
+
+        // ── 详细 profiler 记录 ──
+        if (detailedProfilerEnabled) {
+            ForceDeviceSync();
+            auto now = std::chrono::system_clock::now();
+            double kernelElapsed = GetSpan(afterPrep, afterKernel);
+            double ioElapsed     = GetSpan(afterDispatch, afterIO);
+            double prepElapsed   = GetSpan(afterIO, afterPrep);
+            double dispatchElapsed = GetSpan(st, afterDispatch);
+
+            // 确定 layer (优先 intParams，其次 currentLayer)
+            int layer = currentLayer;
+            auto layerIt = intParams.find("layer");
+            if (layerIt != intParams.end()) layer = layerIt->second;
+            int chunk = currentChunk;
+
+            std::string lk = LayerKey(layer, opType);
+            std::string ck = ChunkKey(chunk, opType);
+            std::string dk = DevKey(usedDevice, opType);
+            std::string lck = (chunk >= 0 && layer >= 0) ? ChunkKey(chunk, "L" + std::to_string(layer) + "." + opType) : "";
+
+            // 按 op 类型聚合
+            AddDetailedTime(kernelProfiler, opType, kernelElapsed);
+            AddDetailedTime(ioProfiler, opType, ioElapsed);
+            AddDetailedTime(prepProfiler, opType, prepElapsed);
+            AddDetailedTime(dispatchProfiler, opType, dispatchElapsed);
+
+            // 逐层
+            if (!lk.empty()) {
+                AddDetailedTime(layerKernelProfiler, lk, kernelElapsed);
+                AddDetailedTime(layerIoProfiler, lk, ioElapsed);
+                AddDetailedTime(layerPrepProfiler, lk, prepElapsed);
+                layerCallCount[lk]++;
+            }
+
+            // 逐卡
+            if (!dk.empty()) {
+                AddDetailedTime(devKernelProfiler, dk, kernelElapsed);
+            }
+            if (!lk.empty() && !dk.empty()) {
+                AddDetailedTime(devLayerKernelProfiler, DevKey(usedDevice, "L" + std::to_string(layer) + "." + opType), kernelElapsed);
+            }
+
+            // 逐 chunk
+            if (!ck.empty()) {
+                AddDetailedTime(chunkOpProfiler, ck, kernelElapsed);
+            }
+            if (!lck.empty()) {
+                AddDetailedTime(chunkLayerProfiler, lck, kernelElapsed);
+            }
+        }
+
         float spend = GetSpan(st, std::chrono::system_clock::now());
         profiler[opType] += spend;
     }
@@ -213,8 +310,13 @@ namespace fastllm {
                                const fastllm::DataDict &datas,
                                const fastllm::FloatDict &floatParams,
                                const fastllm::IntDict &intParams) {
+        if (detailedProfilerEnabled) {
+            ForceDeviceSync();
+        }
         auto st = std::chrono::system_clock::now();
-        bool run = false;
+
+        // ── dispatch ──
+        BaseDevice *usedDevice = nullptr;
         for (auto device: devices) {
             if (device->deviceType != deviceType) {
                 continue;
@@ -222,6 +324,7 @@ namespace fastllm {
             if (!device->CanRun(opType, datas, floatParams, intParams)) {
                 continue;
             }
+            usedDevice = device;
 #ifdef USE_CUDA
             if (device->deviceType == "cuda" && device->deviceIds.size() > 0) {
                 FastllmCudaSetDevice(device->deviceIds[0]);
@@ -233,53 +336,118 @@ namespace fastllm {
                 }
             }
 #endif
-            bool intParamsSize = intParams.size();
-            for (auto &it: datas) {
-                if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
-                    int batch = intParams.find(it.first + "___batch")->second;
-                    if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
-                        if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "tfacc" || device->deviceType == "disk") &&
-                            ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
-                            continue;
-                        }
-                        if ((device->deviceType == "cuda" || device->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
-                            continue;
-                        }
-                    }
-                    if ((it.first == "biass") && !((Data**)it.second)[2]) {
-                        continue;
-                    }
-                    for (int i = 0; i < batch; i++) {
-                        if (((Data**)it.second)[i]) {
-                            ((Data**)it.second)[i]->ToDevice((void *) device);
-                        }
-                    }
-                } else {
-                    if (it.second) {
-                        bool copyData = true;
-                        if (it.first == "output") {
-                            copyData = false;
-                        } else if (opType == "SelectExpert" && (it.first == "index" || it.first == "score")) {
-                            copyData = false;
-                        }
-                        it.second->ToDevice((void *) device, copyData);
-                    }
-                }
-            }
-            device->Reshape(opType, datas, floatParams, intParams);
-            device->Run(opType, datas, floatParams, intParams);
-            run = true;
             break;
         }
-        if (!run) {
+        if (!usedDevice) {
             ErrorInFastLLM("Can't run " + opType + " on device " + deviceType + ".");
         }
+        auto afterDispatch = std::chrono::system_clock::now();
+
+        // ── IO ──
+        bool intParamsSize = intParams.size();
+        for (auto &it: datas) {
+            if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
+                int batch = intParams.find(it.first + "___batch")->second;
+                if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
+                    if ((usedDevice->deviceType == "cpu" || usedDevice->deviceType == "numa" || usedDevice->deviceType == "tfacc" || usedDevice->deviceType == "disk") &&
+                        ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
+                        continue;
+                    }
+                    if ((usedDevice->deviceType == "cuda" || usedDevice->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
+                        continue;
+                    }
+                }
+                if ((it.first == "biass") && !((Data**)it.second)[2]) {
+                    continue;
+                }
+                for (int i = 0; i < batch; i++) {
+                    if (((Data**)it.second)[i]) {
+                        ((Data**)it.second)[i]->ToDevice((void *) usedDevice);
+                    }
+                }
+            } else {
+                if (it.second) {
+                    bool copyData = true;
+                    if (it.first == "output") {
+                        copyData = false;
+                    } else if (opType == "SelectExpert" && (it.first == "index" || it.first == "score")) {
+                        copyData = false;
+                    }
+                    it.second->ToDevice((void *) usedDevice, copyData);
+                }
+            }
+        }
+        auto afterIO = std::chrono::system_clock::now();
+
+        // ── prep ──
+        usedDevice->Reshape(opType, datas, floatParams, intParams);
+        auto afterPrep = std::chrono::system_clock::now();
+
+        // ── kernel ──
+        usedDevice->Run(opType, datas, floatParams, intParams);
+        auto afterKernel = std::chrono::system_clock::now();
+
+        // ── 详细 profiler 记录 ──
+        if (detailedProfilerEnabled) {
+            ForceDeviceSync();
+            double kernelElapsed   = GetSpan(afterPrep, afterKernel);
+            double ioElapsed       = GetSpan(afterDispatch, afterIO);
+            double prepElapsed     = GetSpan(afterIO, afterPrep);
+            double dispatchElapsed = GetSpan(st, afterDispatch);
+
+            int layer = currentLayer;
+            auto layerIt = intParams.find("layer");
+            if (layerIt != intParams.end()) layer = layerIt->second;
+            int chunk = currentChunk;
+
+            std::string lk = LayerKey(layer, opType);
+            std::string ck = ChunkKey(chunk, opType);
+            std::string dk = DevKey(usedDevice, opType);
+            std::string lck = (chunk >= 0 && layer >= 0) ? ChunkKey(chunk, "L" + std::to_string(layer) + "." + opType) : "";
+
+            AddDetailedTime(kernelProfiler, opType, kernelElapsed);
+            AddDetailedTime(ioProfiler, opType, ioElapsed);
+            AddDetailedTime(prepProfiler, opType, prepElapsed);
+            AddDetailedTime(dispatchProfiler, opType, dispatchElapsed);
+
+            if (!lk.empty()) {
+                AddDetailedTime(layerKernelProfiler, lk, kernelElapsed);
+                AddDetailedTime(layerIoProfiler, lk, ioElapsed);
+                AddDetailedTime(layerPrepProfiler, lk, prepElapsed);
+                layerCallCount[lk]++;
+            }
+            if (!dk.empty()) {
+                AddDetailedTime(devKernelProfiler, dk, kernelElapsed);
+            }
+            if (!lk.empty() && !dk.empty()) {
+                AddDetailedTime(devLayerKernelProfiler, DevKey(usedDevice, "L" + std::to_string(layer) + "." + opType), kernelElapsed);
+            }
+            if (!ck.empty()) {
+                AddDetailedTime(chunkOpProfiler, ck, kernelElapsed);
+            }
+            if (!lck.empty()) {
+                AddDetailedTime(chunkLayerProfiler, lck, kernelElapsed);
+            }
+        }
+
         float spend = GetSpan(st, std::chrono::system_clock::now());
         profiler[opType] += spend;
     }
 
     void Executor::ClearProfiler() {
         profiler.clear();
+        kernelProfiler.clear();
+        ioProfiler.clear();
+        prepProfiler.clear();
+        dispatchProfiler.clear();
+        layerKernelProfiler.clear();
+        layerIoProfiler.clear();
+        layerPrepProfiler.clear();
+        layerCallCount.clear();
+        devKernelProfiler.clear();
+        devLayerKernelProfiler.clear();
+        chunkOpProfiler.clear();
+        chunkLayerProfiler.clear();
     }
 
     void Executor::AddProfiler(const std::string &opType, float spend) {
@@ -301,6 +469,15 @@ namespace fastllm {
             sum += it.second;
         }
         printf("total spend %f\n", sum);
+        if (detailedProfilerEnabled || !kernelProfiler.empty()) {
+            printf("===== Detailed Profiler (GPU-synced) =====\n");
+            double dsum = 0.0;
+            for (auto &it : kernelProfiler) {
+                printf("  %s: %.4f s\n", it.first.c_str(), it.second);
+                dsum += it.second;
+            }
+            printf("  Detailed total: %.4f s\n", dsum);
+        }
 #ifdef __ANDROID__
         __android_log_print(ANDROID_LOG_INFO, "FastllmProfiler", "===== Profiler Results =====");
         for (auto &it : profiler) {
@@ -309,5 +486,56 @@ namespace fastllm {
         }
         __android_log_print(ANDROID_LOG_INFO, "FastllmProfiler", "total spend %.4f s", sum);
 #endif
+    }
+
+    void Executor::EnableDetailedProfiler(bool enable) {
+        detailedProfilerEnabled = enable;
+        if (enable) {
+            detailedProfilerStart = std::chrono::system_clock::now();
+            ClearProfiler();
+            currentLayer = -1;
+            currentChunk = -1;
+        }
+    }
+
+    bool Executor::IsDetailedProfilerEnabled() const {
+        return detailedProfilerEnabled;
+    }
+
+    void Executor::SetCurrentLayer(int layer) {
+        currentLayer = layer;
+    }
+
+    void Executor::SetCurrentChunk(int chunk) {
+        currentChunk = chunk;
+    }
+
+    static void AppendMap(std::map<std::string, double> &dst, const std::string &prefix, const std::map<std::string, double> &src) {
+        for (const auto &kv : src) {
+            dst[prefix + kv.first] = kv.second;
+        }
+    }
+
+    std::map<std::string, double> Executor::GetDetailedProfilerResults() const {
+        std::map<std::string, double> result;
+        // kernel breakdown
+        AppendMap(result, "op.", kernelProfiler);
+        AppendMap(result, "io.", ioProfiler);
+        AppendMap(result, "prep.", prepProfiler);
+        AppendMap(result, "dispatch.", dispatchProfiler);
+        // per-layer
+        AppendMap(result, "layer.", layerKernelProfiler);
+        AppendMap(result, "layer_io.", layerIoProfiler);
+        AppendMap(result, "layer_prep.", layerPrepProfiler);
+        for (const auto &kv : layerCallCount) {
+            result["layer_cnt." + kv.first] = (double)kv.second;
+        }
+        // per-device
+        AppendMap(result, "dev.", devKernelProfiler);
+        AppendMap(result, "dev_layer.", devLayerKernelProfiler);
+        // per-chunk
+        AppendMap(result, "chunk.", chunkOpProfiler);
+        AppendMap(result, "chunk_ln.", chunkLayerProfiler);
+        return result;
     }
 }

@@ -20,6 +20,80 @@ namespace fastllm {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
+    // PrefillProfiler implementation
+    void PrefillProfiler::Reset() {
+        phaseTimes.clear();
+        layerPhaseTimes.clear();
+        chunkPhaseTimes.clear();
+        subPhaseTimes.clear();
+        layerSubPhaseTimes.clear();
+        currentChunk = 0;
+    }
+
+    void PrefillProfiler::NextChunk() {
+        currentChunk++;
+    }
+
+    void PrefillProfiler::BeginPhase() {
+        ForceDeviceSync();
+        phaseStart = std::chrono::system_clock::now();
+    }
+
+    void PrefillProfiler::EndPhase(const char *phase, int layer) {
+        ForceDeviceSync();
+        auto now = std::chrono::system_clock::now();
+        double elapsed = GetSpan(phaseStart, now);
+        std::string key(phase);
+        phaseTimes[key] += elapsed;
+        if (layer >= 0) {
+            layerPhaseTimes["L" + std::to_string(layer) + "." + key] += elapsed;
+        }
+        chunkPhaseTimes["chunk" + std::to_string(currentChunk) + "." + key] += elapsed;
+        currentPhase.clear();
+    }
+
+    void PrefillProfiler::BeginSubPhase() {
+        ForceDeviceSync();
+        subPhaseStart = std::chrono::system_clock::now();
+    }
+
+    void PrefillProfiler::EndSubPhase(const char *subPhase, int layer) {
+        ForceDeviceSync();
+        auto now = std::chrono::system_clock::now();
+        double elapsed = GetSpan(subPhaseStart, now);
+        std::string key(subPhase);
+        subPhaseTimes[key] += elapsed;
+        if (layer >= 0) {
+            layerSubPhaseTimes["L" + std::to_string(layer) + "." + key] += elapsed;
+        }
+    }
+
+    std::map<std::string, double> PrefillProfiler::GetFlattenedTimes() const {
+        std::map<std::string, double> result;
+        for (const auto &kv : phaseTimes) {
+            result["phase." + kv.first] = kv.second;
+        }
+        for (const auto &kv : layerPhaseTimes) {
+            result["layer." + kv.first] = kv.second;
+        }
+        for (const auto &kv : chunkPhaseTimes) {
+            result["chunk." + kv.first] = kv.second;
+        }
+        for (const auto &kv : subPhaseTimes) {
+            result["subphase." + kv.first] = kv.second;
+        }
+        for (const auto &kv : layerSubPhaseTimes) {
+            result["layersub." + kv.first] = kv.second;
+        }
+        return result;
+    }
+
+    void Qwen3NextModel::SetPrefillProfilerEnabled(bool enable) { prefillProfiler.enabled = enable; }
+    bool Qwen3NextModel::IsPrefillProfilerEnabled() const { return prefillProfiler.enabled; }
+    void Qwen3NextModel::ClearPrefillProfiler() { prefillProfiler.Reset(); }
+    void Qwen3NextModel::NextPrefillChunk() { prefillProfiler.NextChunk(); }
+    std::map<std::string, double> Qwen3NextModel::GetPrefillProfilerResults() const { return prefillProfiler.GetFlattenedTimes(); }
+
     Qwen3NextModel::Qwen3NextModel() {
         this->canDoBatchForward = false;
         this->model_type = "qwen3_next";
@@ -215,7 +289,9 @@ namespace fastllm {
         Data* sinDataPtr = &sinData;
         Data* cosDataPtr = &cosData;
 
+        if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
         Embedding(inputIds, this->weight["model.embed_tokens.weight"], hiddenStates);
+        if (prefillProfiler.enabled) { prefillProfiler.EndPhase("embedding"); }
 
         int seqlen = hiddenStates.dims[1];
         if (weights.size() == 0) {
@@ -254,11 +330,14 @@ namespace fastllm {
         Data inv_scale_data = Data(DataType::FLOAT32, {head_k_dim}, v_inv_scale);
 
         for (int i = 0; i < block_cnt; i++) {
+            SetCurrentLayer(i);
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
 
+            if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
             RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".input_layernorm.weight"],
                     rms_norm_eps, attenInput);
             ToDataType(attenInput, attenInputTemp, this->dataType);
+            if (prefillProfiler.enabled) { prefillProfiler.EndPhase("pre_attn_norm", i); }
             int bsz = attenInput.dims[0], seqlen = attenInput.dims[1];
             Data &pastKey = pastKeyValues[i].first, &pastValue = pastKeyValues[i].second;
             if (GetKVCacheInCPU()) {
@@ -280,6 +359,7 @@ namespace fastllm {
                 std::string mergeQkvBiasName = "model.layers." + std::to_string(i) + ".self_attn.mergeqkv.bias";
 
                 Data qgate, q, gate, k, v;
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Linear(attenInputTemp, weight[qWeightName], weight[qBiasName], qgate);
                 qgate.Reshape({bsz, seqlen, -1, this->head_dim * 2});
                 Split(qgate, -1, 0, this->head_dim, q);
@@ -291,10 +371,14 @@ namespace fastllm {
 
                 k.Reshape({bsz, seqlen, -1, this->head_dim});
                 v.Reshape({bsz, seqlen, -1, this->head_dim});
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_qkv_proj", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 RMSNorm(q, this->weight["model.layers." + std::to_string(i) + ".self_attn.q_norm.weight"], rms_norm_eps, q);
                 RMSNorm(k, this->weight["model.layers." + std::to_string(i) + ".self_attn.k_norm.weight"], rms_norm_eps, k);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_qk_norm", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 if (false) {
                     int dim = cosDataPtr->dims.back();
                     Data qRot, qPass, kRot, kPass;
@@ -309,10 +393,17 @@ namespace fastllm {
                     Cat(kRot, kPass, -1, k);
                 } else {
                     int dim = cosDataPtr->dims.back();
+                    if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                     fastllm::LlamaRotatePosition2DPart(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim, dim);
+                    if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("rope_q", i); }
+                    if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                     fastllm::LlamaRotatePosition2DPart(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim, dim);
+                    if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("rope_k", i); }
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_rope", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 PermuteSelf(q, {0, 2, 1, 3});
                 PermuteSelf(k, {0, 2, 1, 3});
                 PermuteSelf(v, {0, 2, 1, 3});
@@ -321,11 +412,13 @@ namespace fastllm {
                 q.Reshape(qkvSize);
                 k.Reshape(qkvSize);
                 v.Reshape(qkvSize);
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("kv_permute", i); }
 
                 int unitLen = 64;
     #ifdef USE_CUDA
                 unitLen = 128;
     #endif
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 while ((pastKey.dims.size() == 0 && (pastKey.expansionDims.size() == 0 || k.dims[1] > pastKey.expansionDims[1]))
                     || (pastKey.dims.size() > 0 && pastKey.dims[1] + k.dims[1] > pastKey.expansionDims[1])) {
                     std::vector <int> newDims;
@@ -348,21 +441,33 @@ namespace fastllm {
                     }
                     pastValue.Expansion(newDims);
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("kv_expand", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 CatDirect(pastKey, k, 1);
                 CatDirect(pastValue, v, 1);
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("kv_cat", i); }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_kv_cache", i); }
 
                 // 1.2 Attention
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 Attention(q, pastKey, pastValue, attentionMask, qkv, q.dims[0] / pastKey.dims[0], 1.0 / sqrt(head_dim), 1);
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("sdpa_kernel", i); }
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 PermuteSelf(qkv, {1, 0, 2});
                 qkv.Reshape({seqlen, bsz, -1});
                 PermuteSelf(qkv, {1, 0, 2});
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("sdpa_permute", i); }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_compute", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Sigmoid(gate, gate);
                 MulTo(qkv, gate);
-                
+
                 Data oBias = (weight.weight.find(oBiasName) != weight.weight.end()) ? weight[oBiasName] : Data();
                 Linear(qkv, weight[oWeightName], oBias, attenInput);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_output_proj", i); }
             } else {
                 Data &pastKey = pastKeyValues[i].first, &pastValue = pastKeyValues[i].second;
                 pastKey.isLinearAttention = pastValue.isLinearAttention = true;
@@ -375,12 +480,17 @@ namespace fastllm {
                 std::string aLogName = "model.layers." + std::to_string(i) + ".linear_attn.A_log";
                 std::string dtBiasName = "model.layers." + std::to_string(i) + ".linear_attn.dt_bias";
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Linear(attenInputTemp, weight[qkvzWeightName], Data(), mixed_qkvz);
                 Linear(attenInputTemp, weight[baWeightName], Data(), mixed_ba);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("linear_in_proj", i); }
+
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
 
                 mixed_qkvz.Resize({bsz, seqlen, num_k_heads, 2 * head_k_dim + 2 * head_v_dim * num_v_heads / num_k_heads});
                 mixed_ba.Resize({bsz, seqlen, num_k_heads, 2 * num_v_heads / num_k_heads});
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 std::vector <int> qkvz = {head_k_dim, head_k_dim, num_v_heads / num_k_heads * head_v_dim, num_v_heads / num_k_heads * head_v_dim};
                 for (int i = 1; i < qkvz.size(); i++) {
                     qkvz[i] += qkvz[i - 1];
@@ -403,19 +513,23 @@ namespace fastllm {
                 q.Reshape({q.dims[0], q.dims[1], -1});
                 k.Reshape({k.dims[0], k.dims[1], -1});
                 v.Reshape({v.dims[0], v.dims[1], -1});
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("qkvz_split", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 Data qk, qkv, conv;
                 Cat(q, k, -1, qk);
                 Cat(qk, v, -1, qkv);
                 PermuteSelf(qkv, {0, 2, 1});
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("cat_permute", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 if (bsz == 1 && seqlen == 1 && pastKey.dims.size() > 0) {
                     Data hidden_states_new;
                     Cat(pastKey, qkv, -1, hidden_states_new);
                     Split(hidden_states_new, -1, hidden_states_new.dims.back() - 4, hidden_states_new.dims.back(), pastKey);
                     Conv1DPerChannel(
-                        hidden_states_new, weight[conv1dWeightName], weight[conv1dBiasName], 
-                        hidden_states_new.dims[1], weight[conv1dWeightName].dims[0], 4, 1, 0, 
+                        hidden_states_new, weight[conv1dWeightName], weight[conv1dBiasName],
+                        hidden_states_new.dims[1], weight[conv1dWeightName].dims[0], 4, 1, 0,
                         conv
                     );
                     Split(conv, -1, conv.dims.back() - 1, conv.dims.back(), qkv);
@@ -430,21 +544,23 @@ namespace fastllm {
                     }
 
                     Conv1DPerChannel(
-                        qkv, weight[conv1dWeightName], weight[conv1dBiasName], 
-                        qkv.dims[1], weight[conv1dWeightName].dims[0], 4, 1, 3, 
+                        qkv, weight[conv1dWeightName], weight[conv1dBiasName],
+                        qkv.dims[1], weight[conv1dWeightName].dims[0], 4, 1, 3,
                         conv
                     );
                     Split(conv, -1, 0, seqlen, qkv);
                     Silu(qkv, qkv);
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("conv1d", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 int kd = num_k_heads * head_k_dim, vd = num_v_heads * head_v_dim;
                 PermuteSelf(qkv, {0, 2, 1});
 
                 Split(qkv, -1, 0, kd, q);
                 Split(qkv, -1, kd, kd + kd, k);
                 Split(qkv, -1, kd + kd, kd + kd + vd, v);
-                
+
                 q.Reshape({q.dims[0], q.dims[1], -1, head_k_dim});
                 k.Reshape({k.dims[0], k.dims[1], -1, head_k_dim});
                 v.Reshape({v.dims[0], v.dims[1], -1, head_v_dim});
@@ -463,9 +579,15 @@ namespace fastllm {
                     q.Reshape({q.dims[0], q.dims[1], -1, q.dims.back()});
                     k.Reshape({k.dims[0], k.dims[1], -1, k.dims.back()});
                 }
-                
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("conv_post", i); }
+
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("linear_conv", i); }
+
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 Sigmoid(b, b); // beta = b.sigmoid()
                 MambaSoftplus(a, weight[aLogName], weight[dtBiasName], g); // g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("act_prep", i); }
                 Data &last_recurrent_state = pastValue;
                 Data core_attn_out, core_attn_out_temp;
                 if (bsz == 1 && seqlen == 1 && pastKey.dims.size() > 0) {
@@ -521,15 +643,18 @@ namespace fastllm {
                     int pad_size = (chunk_size - seq % chunk_size) % chunk_size;
 
                     Data qtemp, qq, kk, vv, bb, gg, decayMask;
+                    if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                     {
-                        // pad 
+                        // pad
                         Pad(q, 2, pad_size, qtemp); // query = F.pad(query, (0, 0, 0, pad_size))
                         Pad(k, 2, pad_size, kk); // key = F.pad(key, (0, 0, 0, pad_size))
                         Pad(v, 2, pad_size, vv); // value = F.pad(value, (0, 0, 0, pad_size))
                         Pad(b, 2, pad_size, bb); // beta = F.pad(beta, (0, pad_size))
                         Pad(g, 2, pad_size, gg); // g = F.pad(g, (0, pad_size))
                     }
+                    if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_pad", i); }
 
+                    if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                     int tot_heads = seq + pad_size;
                     float scale = 1.0f / pow(qtemp.dims.back(), 0.5);
                     Mul(qtemp, scale, qq); // query = query * scale
@@ -558,8 +683,8 @@ namespace fastllm {
 
                     TransferAttn(attn);
                     MatMul(attn, v_beta, vv);
-                    
-                    Data k_temp, k_cumdecay;                    
+
+                    Data k_temp, k_cumdecay;
                     Exp(gg, g);
 
                     Mul(k_beta, 1.0f, k_temp);
@@ -570,7 +695,9 @@ namespace fastllm {
                         last_recurrent_state.Resize({key_batch_size, key_sequence_length, key_k_head_dim, v_head_dim});
                         last_recurrent_state.Allocate(0.0f);
                     }
+                    if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_prep", i); }
 
+                    if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                     for (int i = 0; i < tot_heads / chunk_size; i++) {
                         Data q_i, k_i, v_i, decay_mask_i, k_cumdecay_i;
                         Split(qq, 2, i, i + 1, q_i);
@@ -639,8 +766,10 @@ namespace fastllm {
                     Split(core_attn_out, 2, 0, seq, core_attn_out_temp);
                     PermuteSelf(core_attn_out_temp, {0, 2, 1, 3});
                     Mul(core_attn_out_temp, 1.0f, core_attn_out);
+                    if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_loop", i); }
                 }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 {
                     // z_shape_og = z.shape
                     // core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
@@ -659,16 +788,20 @@ namespace fastllm {
                     MulTo(core_attn_out, z);
 
                     core_attn_out.Reshape({zShape[0], zShape[1], -1});
-                    Linear(core_attn_out, 
-                        this->weight["model.layers." + std::to_string(i) + ".linear_attn.out_proj.weight"], 
+                    Linear(core_attn_out,
+                        this->weight["model.layers." + std::to_string(i) + ".linear_attn.out_proj.weight"],
                         this->weight["model.layers." + std::to_string(i) + ".linear_attn.out_proj.bias"], attenInput);
+                    if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("post_norm", i); }
+                    if (prefillProfiler.enabled) { prefillProfiler.EndPhase("linear_compute", i); }
                 }
             }
 
             ToDataType(attenInput, DataType::FLOAT32);
             AddTo(hiddenStates, attenInput);
 
-            RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".post_attention_layernorm.weight"], rms_norm_eps, attenInput);           
+            if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
+            RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".post_attention_layernorm.weight"], rms_norm_eps, attenInput);
+            if (prefillProfiler.enabled) { prefillProfiler.EndPhase("post_attn_rmsnorm", i); }           
 
             // 2. moe mlp
             {
@@ -679,26 +812,34 @@ namespace fastllm {
                 int batch = attenInput.dims[0], len = attenInput.dims[1];
                 attenInput.Reshape({batch * len, attenInput.dims[2]});
                 Data sharedGate, sharedGateRepeat;
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Linear(attenInput, weight[gateWeightName], Data(), routerLogits);
                 Linear(attenInput, weight["model.layers." + std::to_string(i) + ".mlp.shared_expert.gateup_proj.weight"], Data(), w3);
                 Linear(attenInput, weight["model.layers." + std::to_string(i) + ".mlp.shared_expert_gate.weight"], Data(), sharedGate);
                 bool needNorm = true;
                 Softmax(routerLogits, routerLogits, -1);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_router", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Swiglu(w3, w1);
                 Linear(w1, weight["model.layers." + std::to_string(i) + ".mlp.shared_expert.down_proj.weight"], Data(), moeFinal2);
                 Sigmoid(sharedGate, sharedGate);
-                
+
                 if (sharedGate.Count(0) == 1) {
                     MulTo(moeFinal2, sharedGate);
                 } else {
                     MulTo(moeFinal2, sharedGate);
                 }
-                
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_shared_expert", i); }
+
                 Data expertIndex, expertScore;
-                SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok, needNorm, 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
+                SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok, needNorm,
                             this->routed_scaling_factor, weight.weight.find(gateBiasName) != weight.weight.end() ? &weight[gateBiasName] : nullptr);
                 ApplyDeviceMap(this->moeDeviceMap, i + 1, block_cnt);
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("select_expert", i); }
+                if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                 MergeMOE (
                         attenInput, expertIndex, expertScore,
                         weights[i], biass[i],
@@ -706,7 +847,10 @@ namespace fastllm {
                         1.0f,
                         moeFinal, i
                 );
+                if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("merge_moe", i); }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_expert_compute", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 moeFinal.Reshape(hiddenStates.dims);
                 Data tempMoeFinal;
                 tempMoeFinal.CopyFrom(moeFinal);
@@ -714,6 +858,7 @@ namespace fastllm {
                 AddTo(hiddenStates, tempMoeFinal);
                 moeFinal2.Reshape(hiddenStates.dims);
                 AddTo(hiddenStates, moeFinal2);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_residual", i); }
             }
         }
 
@@ -739,8 +884,13 @@ namespace fastllm {
         std::vector <int> lastRet;
         {
             auto &hiddenStates = *lastHiddenStates;
+            if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
             RMSNorm(hiddenStates, weight["model.norm.weight"], rms_norm_eps, hiddenStates);
+            if (prefillProfiler.enabled) { prefillProfiler.EndPhase("final_norm"); }
+
+            if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
             Linear(hiddenStates, weight["lm_head.weight"], Data(), logits);
+            if (prefillProfiler.enabled) { prefillProfiler.EndPhase("lm_head"); }
 
             // logits.Print();
             // exit(0);
@@ -862,7 +1012,9 @@ namespace fastllm {
             }
         }
 
+        if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
         Embedding(inputIds, this->weight["model.embed_tokens.weight"], hiddenStates);
+        if (prefillProfiler.enabled) { prefillProfiler.EndPhase("embedding"); }
 
         int seqlen = hiddenStates.dims[1];
         Data attenInputTemp;
@@ -870,10 +1022,12 @@ namespace fastllm {
 
         for (int i = 0; i < block_cnt; i++) {
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
+            if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
             RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".input_layernorm.weight"],
                     rms_norm_eps, attenInput);
-            
+
             ToDataType(attenInput, attenInputTemp, this->dataType);
+            if (prefillProfiler.enabled) { prefillProfiler.EndPhase("pre_attn_norm", i); }
             for (int b = 0; b < batch; b++) {
                 Data &pastKey = *pastKeyValues[b * block_cnt + i].first, &pastValue = *pastKeyValues[b * block_cnt + i].second;
                 if (GetKVCacheInCPU()) {
@@ -897,11 +1051,12 @@ namespace fastllm {
 
                 // 1.1 Get q, k, v
                 int bsz = attenInput.dims[0], seqlen = attenInput.dims[1];
-                
+
                 Data qBias = (weight.weight.find(qBiasName) != weight.weight.end()) ? weight[qBiasName] : Data();
                 Data kBias = (weight.weight.find(kBiasName) != weight.weight.end()) ? weight[kBiasName] : Data();
                 Data vBias = (weight.weight.find(vBiasName) != weight.weight.end()) ? weight[vBiasName] : Data();
-                
+
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Linear(attenInputTemp, weight[qWeightName], qBias, qgate);
 
                 Linear(attenInputTemp, weight[kWeightName], kBias, k);
@@ -914,9 +1069,12 @@ namespace fastllm {
                 Split(qgate, -1, 0, this->head_dim, q);
                 Split(qgate, -1, this->head_dim, qgate.dims.back(), gate);
                 gate.Reshape({gate.dims[0], gate.dims[1], -1});
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_qkv_proj", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 RMSNorm(q, this->weight["model.layers." + std::to_string(i) + ".self_attn.q_norm.weight"], rms_norm_eps, q);
                 RMSNorm(k, this->weight["model.layers." + std::to_string(i) + ".self_attn.k_norm.weight"], rms_norm_eps, k);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_qk_norm", i); }
 
                 int cacheOuter = k.dims[2], cacheInner = k.dims[3];
                 for (int b = 0; b < batch; b++) {
@@ -953,6 +1111,7 @@ namespace fastllm {
                     }
                 }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 {
                     int dim = cosDataPtr->dims.back();
                     Data qRot, qPass, kRot, kPass;
@@ -967,12 +1126,14 @@ namespace fastllm {
                     Cat(qRot, qPass, -1, q);
                     Cat(kRot, kPass, -1, k);
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_rope", i); }
 
                 Data attenOutput = Data(this->dataType);
                 int total = 0;
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 if (false) {
-                    
+
                 } else {
                     if (all1 && batch > 1) {
                         q.Reshape({-1, q.dims[2], q.dims[3]});
@@ -1025,7 +1186,9 @@ namespace fastllm {
                     CatDirectBatch(keys, pointersK, 1);
                     CatDirectBatch(values, pointersV, 1);
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_kv_cache", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 if (all1 && batch > 1) {
                     attenOutput.ToDevice(q.dataDevice);
                     attenOutput.Resize({1, batch, embed_dim});
@@ -1062,19 +1225,25 @@ namespace fastllm {
                     }
                 }
 
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_compute", i); }
+
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Sigmoid(gate, gate);
                 MulTo(attenOutput, gate);
 
                 Data oBias = (weight.weight.find(oBiasName) != weight.weight.end()) ? weight[oBiasName] : Data();
                 Linear(attenOutput, weight[oWeightName], oBias, attenLastOutput);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("attn_output_proj", i); }
             } else {
 
             }
 
             ToDataType(attenLastOutput, DataType::FLOAT32);
             AddTo(hiddenStates, attenLastOutput);
+            if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
             RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".post_attention_layernorm.weight"], rms_norm_eps, attenInput);
-            
+            if (prefillProfiler.enabled) { prefillProfiler.EndPhase("post_attn_rmsnorm", i); }
+
             // 2. moe mlp
             if (weight.weight.find("model.layers." + std::to_string(i) + ".mlp.gate_proj.weight") != weight.weight.end()) {
                 if (CanRunLinearEx(LinearExType::ExSilu)) {
@@ -1094,19 +1263,22 @@ namespace fastllm {
 
                 int batch = attenInput.dims[0], len = attenInput.dims[1];
                 attenInput.Reshape({batch * len, attenInput.dims[2]});
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 Linear(attenInput, weight[gateWeightName], Data(), routerLogits);
 
                 bool needNorm = true;
                 Softmax(routerLogits, routerLogits, -1);
 
                 Data expertIndex, expertScore;
-                if (weight.weight.find("model.layers." + std::to_string(i) + ".mlp.experts.0.gateup_proj.weight") != weight.weight.end() 
+                if (weight.weight.find("model.layers." + std::to_string(i) + ".mlp.experts.0.gateup_proj.weight") != weight.weight.end()
                     && CanRunMergeMOE(attenInput, biass[i])) {
-                    SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok, needNorm, 
+                    SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok, needNorm,
                                 this->routed_scaling_factor, weight.weight.find(gateBiasName) != weight.weight.end() ? &weight[gateBiasName] : nullptr);
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_router", i); }
                 ApplyDeviceMap(this->moeDeviceMap, i + 1, block_cnt);
-                if (weight.weight.find("model.layers." + std::to_string(i) + ".mlp.experts.0.gateup_proj.weight") != weight.weight.end() 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
+                if (weight.weight.find("model.layers." + std::to_string(i) + ".mlp.experts.0.gateup_proj.weight") != weight.weight.end()
                     && CanRunMergeMOE(attenInput, biass[i])) {
                     MergeMOE (
                         attenInput, expertIndex, expertScore,
@@ -1189,19 +1361,27 @@ namespace fastllm {
                     }
                     moeFinal.expansionDims.clear();
                 }
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_expert_compute", i); }
 
+                if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 moeFinal.Reshape(hiddenStates.dims);
 
                 Data tempMoeFinal;
                 tempMoeFinal.CopyFrom(moeFinal);
                 ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
                 AddTo(hiddenStates, tempMoeFinal);
+                if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_residual", i); }
             }
         }
 
         Data logits, curLogit;
+        if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
         RMSNorm(hiddenStates, weight["model.norm.weight"], rms_norm_eps, hiddenStates);
+        if (prefillProfiler.enabled) { prefillProfiler.EndPhase("final_norm"); }
+
+        if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
         Linear(hiddenStates, weight["lm_head.weight"], Data(), logits);
+        if (prefillProfiler.enabled) { prefillProfiler.EndPhase("lm_head"); }
         std::vector <int> lastRet;
         int total = 0;
 

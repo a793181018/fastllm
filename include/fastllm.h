@@ -791,6 +791,16 @@ namespace fastllm {
 
     void PrintProfiler();
 
+    void EnableDetailedProfiler(bool enable);
+
+    bool IsDetailedProfilerEnabled();
+
+    std::map<std::string, double> GetDetailedProfilerResults();
+
+    void SetCurrentLayer(int layer);
+
+    void SetCurrentChunk(int chunk);
+
     void ApplyDeviceMap(const std::map <std::string, int> &deviceMap, int current, int total); // 执行到了current, 一共total，使用deviceMap切换设备
 
     int LLMSamplingOnly(Data &logits, int outerOffset, const GenerationConfig &config);

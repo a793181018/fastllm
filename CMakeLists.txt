@@ -18,6 +18,8 @@ option(USE_MMAP "use mmap" OFF)
 
 option(USE_SENTENCEPIECE "use sentencepiece" OFF)
 
+option(USE_FLASHINFER "use flashInfer" ON)
+
 option(USE_IVCOREX "use iluvatar corex gpu" OFF)
 
 option(BUILD_CLI "build cli" OFF)
@@ -133,6 +135,8 @@ message(STATUS "BUILD_CLI: ${BUILD_CLI}")
 
 message(STATUS "USE_SENTENCEPIECE: ${USE_SENTENCEPIECE}")
 
+message(STATUS "USE_FLASHINFER: ${USE_FLASHINFER}")
+
 message(STATUS "USE_IVCOREX: ${USE_IVCOREX}")
 
 message(STATUS "MAKE_WHL_X86: ${MAKE_WHL_X86}")
@@ -167,7 +171,9 @@ else()
     if (MAKE_WHL_X86)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread --std=c++17 -O2 -mavx -mavx2 -mf16c -mfma -static-libstdc++ -static-libgcc -fPIC -Wl,-Bsymbolic -Wl,--exclude-libs,ALL")
     else()
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread --std=c++17 -O2 -march=native")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread --std=c++17 -O2")
+        add_compile_options(-Wno-stringop-overread)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=native>)
     endif()
     message(STATUS "CMAKE_SYSTEM_PROCESSOR: ${CMAKE_SYSTEM_PROCESSOR}")
     if (CXX_MAJOR_VERSION GREATER_EQUAL 10 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
@@ -228,7 +234,10 @@ include_directories(include/devices/cpu)
 include_directories(include/devices/disk)
 include_directories(third_party/json11)
 include_directories(third_party/gguf)
-include_directories(third_party/flashinfer)
+if (USE_FLASHINFER)
+    include_directories(third_party/flashinfer)
+    add_compile_definitions(USE_FLASHINFER)
+endif()
 
 if (USE_MMAP)
     add_compile_definitions(USE_MMAP)

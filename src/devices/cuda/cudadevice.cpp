@@ -2313,8 +2313,12 @@ namespace fastllm {
             return;
         }
 
+#ifdef USE_FLASHINFER
         bool ok = FastllmCudaMLAPaged(qNope, qPe, kvCachePaged, peCachePaged, output, softmaxScale);
         AssertInFastLLM(ok, "CudaMergeMLAPaged: FastllmCudaMLAPaged failed.\n");
+#else
+        AssertInFastLLM(false, "CudaMergeMLAPaged: requires USE_FLASHINFER (flashInfer not compiled).\n");
+#endif
     }
 
     // 将 output.cpuData 中的值拷入 GPU，按数据类型加到 output.cudaData 中，然后将结果拷回 CPU

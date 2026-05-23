@@ -13,6 +13,35 @@ namespace fastllm {
         std::vector <BaseDevice*> devices;
         std::map <std::string, float> profiler;
 
+        // 详细profiler: GPU同步 + 分层 + 分算子类型 + 多维度
+        bool detailedProfilerEnabled = false;
+        std::chrono::system_clock::time_point detailedProfilerStart;
+
+        // 上下文
+        int currentLayer = -1;
+        int currentChunk = -1;
+
+        // 按 op 类型聚合 (kernel)
+        std::map <std::string, double> kernelProfiler;     // opType -> kernel time
+        // 按 op 类型聚合 (io / prep / dispatch)
+        std::map <std::string, double> ioProfiler;          // opType -> ToDevice time
+        std::map <std::string, double> prepProfiler;        // opType -> Reshape time
+        std::map <std::string, double> dispatchProfiler;    // opType -> dispatch overhead
+
+        // 逐层: "L{layer}.{opType}" -> time
+        std::map <std::string, double> layerKernelProfiler;
+        std::map <std::string, double> layerIoProfiler;
+        std::map <std::string, double> layerPrepProfiler;
+        std::map <std::string, int>    layerCallCount;
+
+        // 逐卡: "{devType}:{id}.{opType}" -> time
+        std::map <std::string, double> devKernelProfiler;
+        std::map <std::string, double> devLayerKernelProfiler; // "{devType}:{id}.L{layer}.{opType}"
+
+        // 逐 chunk: "C{chunk}.{opType}" -> time
+        std::map <std::string, double> chunkOpProfiler;
+        std::map <std::string, double> chunkLayerProfiler;     // "C{chunk}.L{layer}.{opType}"
+
     public:
         Executor (); // 创建默认的Executor
 
@@ -32,7 +61,7 @@ namespace fastllm {
 
         bool CanRunOnFirstDevice(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
                        const fastllm::IntDict &intParams);
-                       
+
         // 运行一个op
         void Run(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
                  const fastllm::IntDict &intParams);
@@ -52,6 +81,15 @@ namespace fastllm {
         float GetProfilerTotal() const;
 
         void PrintProfiler();
+
+        // 详细profiler: 启用后每次Run都会ForceDeviceSync获得精确GPU计时
+        void EnableDetailedProfiler(bool enable);
+        bool IsDetailedProfilerEnabled() const;
+        std::map<std::string, double> GetDetailedProfilerResults() const;
+
+        // 上下文设置 (用于逐层/逐chunk追踪)
+        void SetCurrentLayer(int layer);
+        void SetCurrentChunk(int chunk);
 
         std::string firstDevice;
     };

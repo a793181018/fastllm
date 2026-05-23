@@ -826,4 +826,66 @@ extern "C" {
         }
         return fvalue;
     }
+
+    DLL_EXPORT void set_prefill_profiling_llm_model(int modelId, bool enabled) {
+        auto model = models.GetModel(modelId);
+        model->SetPrefillProfilerEnabled(enabled);
+    }
+
+    DLL_EXPORT char *get_prefill_profiler_results_llm_model(int modelId) {
+        auto model = models.GetModel(modelId);
+        auto results = model->GetPrefillProfilerResults();
+        if (results.empty()) {
+            char *ret = new char[3];
+            strcpy(ret, "{}");
+            return ret;
+        }
+        std::string json = "{";
+        bool first = true;
+        for (const auto &kv : results) {
+            if (!first) json += ",";
+            first = false;
+            json += "\"" + kv.first + "\":" + std::to_string(kv.second);
+        }
+        json += "}";
+        char *ret = new char[json.size() + 1];
+        strcpy(ret, json.c_str());
+        return ret;
+    }
+
+    DLL_EXPORT void enable_detailed_profiler(bool enabled) {
+        fastllm::EnableDetailedProfiler(enabled);
+    }
+
+    DLL_EXPORT bool is_detailed_profiler_enabled() {
+        return fastllm::IsDetailedProfilerEnabled();
+    }
+
+    DLL_EXPORT char *get_detailed_profiler_results() {
+        auto results = fastllm::GetDetailedProfilerResults();
+        if (results.empty()) {
+            char *ret = new char[3];
+            strcpy(ret, "{}");
+            return ret;
+        }
+        std::string json = "{";
+        bool first = true;
+        for (const auto &kv : results) {
+            if (!first) json += ",";
+            first = false;
+            json += "\"" + kv.first + "\":" + std::to_string(kv.second);
+        }
+        json += "}";
+        char *ret = new char[json.size() + 1];
+        strcpy(ret, json.c_str());
+        return ret;
+    }
+
+    DLL_EXPORT void set_current_layer(int layer) {
+        fastllm::SetCurrentLayer(layer);
+    }
+
+    DLL_EXPORT void set_current_chunk(int chunk) {
+        fastllm::SetCurrentChunk(chunk);
+    }
 };

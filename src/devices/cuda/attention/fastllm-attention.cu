@@ -2,6 +2,7 @@
 // Created by huangyuyang on 1/21/26.
 //
 // FlashInfer includes
+#ifdef USE_FLASHINFER
 #include "attention_impl.cuh"
 #include "attention/default_prefill_params.cuh"
 #include "attention/variants.cuh"
@@ -11,6 +12,7 @@
 #include "fastdiv.cuh"
 #include "pos_enc.cuh"
 #include "utils.cuh"
+#endif
 
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
@@ -911,7 +913,9 @@ extern bool FastllmCudaPermute(fastllm::Data &input, const std::vector<int> &axi
 
 bool FastllmCudaHalfAttention(const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
                               const fastllm::Data &mask, const fastllm::Data &output, int group, float scale, int maskType) {
+#ifdef USE_FLASHINFER
     using namespace flashinfer;
+#endif
     
     int q0 = q.dims[0], q1 = q.dims[1], q2 = q.dims[2], k0 = k.dims[0], k1 = k.dims[1], v2 = v.dims[2];
     half *qd = (half*)q.cudaData;
@@ -959,18 +963,19 @@ bool FastllmCudaHalfAttention(const fastllm::Data &q, const fastllm::Data &k, co
     uint32_t head_dim_vo = v2;           // VO head dimension
     
     // 确定 mask mode - FlashInfer 的 custom mask 需要 bit-packed 格式，暂时不支持
+#ifdef USE_FLASHINFER
     MaskMode mask_mode = MaskMode::kNone;
     bool use_custom_mask = (maskd != nullptr);
-// printf("maskType = %d, use_custom_mask = %d, batch = %d\n", maskType, use_custom_mask, batch);
     if (maskType == 0 && !use_custom_mask && batch == 1) {
         mask_mode = MaskMode::kCausal;
     }
-mask_mode = MaskMode::kCausal;
-    // 注意：FlashInfer 的 custom mask 格式与 fastllm 不同，暂时禁用
+    mask_mode = MaskMode::kCausal;
     if (use_custom_mask) {
-        // Fallback 到原始实现，因为 mask 格式不兼容
         use_custom_mask = false;
     }
+#else
+    bool use_custom_mask = (maskd != nullptr);
+#endif
     
     // FlashInfer 支持 HND 布局，使用 HND 布局实现
     // fastllm 的数据布局是 HND: [num_heads, seq_len, head_dim]
@@ -978,13 +983,16 @@ mask_mode = MaskMode::kCausal;
     // - stride_n (token 之间的 stride) = head_dim
     // - stride_h (head 之间的 stride) = seq_len * head_dim
     bool use_flashinfer = (head_dim_qk == 128 && head_dim_vo == 128 && !use_custom_mask);
-// use_flashinfer = false;
+#ifndef USE_FLASHINFER
+    use_flashinfer = false;
+#endif
     // 调试信息：打印参数值
     if (use_flashinfer) {
         // printf("FlashInfer params: q0=%d, q1=%d, q2=%d, k0=%d, k1=%d, v2=%d, group=%d, batch=%d\n", q0, q1, q2, k0, k1, v2, group, batch);
         // printf("  num_kv_heads=%u, num_qo_heads=%u, actual_batch=%u, qo_len=%u, kv_len=%u\n", num_kv_heads, num_qo_heads, actual_batch, qo_len, kv_len);
     }
     
+#ifdef USE_FLASHINFER
     if (use_flashinfer) {
         // 为每个 batch item 调用 FlashInfer
         // q0 = batch * num_qo_heads，所以需要按 batch 循环
@@ -1088,7 +1096,8 @@ FastllmCudaPermute(*((fastllm::Data*)&output), {1, 0, 2});
             return true;
         }
     }
-    
+#endif // USE_FLASHINFER
+
     // Fallback 到原始实现
     half beta = __float2half_rn(0.0f), one = __float2half_rn(1.0f), hscale = __float2half_rn(scale);
     if (q1 >= 1024 || (q1 > 1 && q1 != k1 && k1 >= 1024)) {
@@ -2093,6 +2102,7 @@ static size_t ParseSizeFromEnv(const char* env_name, size_t default_size) {
     return result;
 }
 
+#ifdef USE_FLASHINFER
 struct FlashInferWorkSpaceManager {
     const size_t float_workspace_size = ParseSizeFromEnv("FT_FLOAT_WORKSPACE_SIZE", 256 * 1024 * 1024);
     const size_t int_workspace_size = 64 * 1024 * 1024;     // 64 MB
@@ -2138,13 +2148,21 @@ FlashInferWorkSpaceManager& getFastllmFlashInferWorkSpace() {
     s_fastllmFlashInferWorkSpaceMap[id] = std::move(manager);
     return *ptr;
 }
+#endif // USE_FLASHINFER
 
 void *FastllmCudaGetFlashInferFloatWorkspace(size_t *outSize) {
+#ifdef USE_FLASHINFER
     FlashInferWorkSpaceManager &workspace = getFastllmFlashInferWorkSpace();
     if (outSize != nullptr) {
         *outSize = workspace.float_workspace_size;
     }
     return workspace.d_float_workspace;
+#else
+    if (outSize != nullptr) {
+        *outSize = 0;
+    }
+    return nullptr;
+#endif
 }
 
 void *FastllmBorrowDequantScratch(size_t needBytes, size_t *outBytes, bool *outOwn) {
@@ -2177,6 +2195,7 @@ void FastllmReleaseDequantScratch(void *ptr, bool own) {
     }
 }
 
+#ifdef USE_FLASHINFER
 template <uint32_t CTA_TILE_Q, uint32_t HEAD_DIM, typename DType, typename Params>
 static cudaError_t FastllmDispatchPagedPrefillKernel(Params &prefill_params, DType *tmp_v, float *tmp_s,
                                                      bool enable_pdl, cudaStream_t stream) {
@@ -2819,3 +2838,15 @@ bool FastllmCudaMLAPaged(const fastllm::Data &qNope, const fastllm::Data &qPe, c
     DeviceSync();
     return true;
 }
+#else // !USE_FLASHINFER
+
+bool FastllmCudaHalfPagedAttention(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &output, int group, float scale, bool inited) {
+    return false;
+}
+bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches, fastllm::Data &vCaches, fastllm::Data &qSizes, fastllm::Data &pageSizes, fastllm::Data &pageIndexs, fastllm::Data &lastPageLens, fastllm::Data &output, int group, float scale, int attentionType, bool inited, bool sync) {
+    return false;
+}
+bool FastllmCudaMLAPaged(const fastllm::Data &qNope, const fastllm::Data &qPe, const fastllm::Data &kvCachePaged, const fastllm::Data &peCachePaged, fastllm::Data &output, float softmaxScale) {
+    return false;
+}
+#endif // USE_FLASHINFER

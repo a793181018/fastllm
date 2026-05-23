@@ -293,6 +293,13 @@ namespace fastllm {
 
         virtual bool UseGenericHistoryCache() const { return true; }
 
+        // Prefill profiling hooks (default no-ops, overridden by models that support profiling)
+        virtual void SetPrefillProfilerEnabled(bool enable) {}
+        virtual bool IsPrefillProfilerEnabled() const { return false; }
+        virtual void ClearPrefillProfiler() {}
+        virtual void NextPrefillChunk() {}
+        virtual std::map<std::string, double> GetPrefillProfilerResults() const { return {}; }
+
         virtual std::string MakeInput(const std::string &history, int round, const std::string &input) = 0; // 根据历史信息和当前输入生成prompt
 
         virtual std::string MakeHistory(const std::string &history, int round, const std::string &input, const std::string &output) = 0; // 根据当前回复更新history

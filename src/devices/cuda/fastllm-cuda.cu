@@ -18,7 +18,13 @@
 #include <type_traits>
 #include <vector>
 #include <cuda_fp8.h>
+#ifdef USE_FLASHINFER
 #include "sampling.cuh"
+#endif
+#ifndef USE_FLASHINFER
+#include <cub/cub.cuh>
+using MaxReduceOp = cub::Max;
+#endif
 
 void showError(cudaError_t result, char const* const message, const char* const file,
            int const line) {
@@ -5207,11 +5213,98 @@ bool FastllmCudaTopKTopPSampling(float *logits, float *temperatures,
     static std::mt19937 rng(std::random_device{}());
     uint64_t seed = rng();
 
+#ifdef USE_FLASHINFER
     flashinfer::sampling::TopKTopPSamplingFromProb<float, int>(
         cudaProbs, cudaTopKArr, cudaTopPArr, cudaOutput,
         (int *)nullptr,
         (uint32_t)batch, (int)0, 0.0f,
         (uint32_t)vocabSize, false, seed, 0, 0);
+#else
+    {
+        // CPU fallback for top-k/top-p sampling
+        std::vector<float> hostProbs(batch * vocabSize);
+        std::vector<float> hostTemperatures(batch);
+        std::vector<int> hostTopK(batch);
+        std::vector<float> hostTopP(batch);
+        FastllmCudaCopyFromDeviceToHost(hostProbs.data(), cudaProbs, batch * vocabSize * sizeof(float));
+        FastllmCudaCopyFromDeviceToHost(hostTemperatures.data(), cudaTemperatures, batch * sizeof(float));
+        FastllmCudaCopyFromDeviceToHost(hostTopK.data(), cudaTopKArr, batch * sizeof(int));
+        FastllmCudaCopyFromDeviceToHost(hostTopP.data(), cudaTopPArr, batch * sizeof(float));
+        DeviceSync();
+
+        std::vector<int> hostOutput(batch);
+        std::mt19937 gen(seed);
+        for (int b = 0; b < batch; b++) {
+            int topK = hostTopK[b];
+            float topP = hostTopP[b];
+            float *probs = &hostProbs[b * vocabSize];
+
+            // Top-K filtering: zero out probs below top-K
+            if (topK > 0 && topK < vocabSize) {
+                std::vector<std::pair<float, int>> sorted(vocabSize);
+                for (int i = 0; i < vocabSize; i++) {
+                    sorted[i] = {probs[i], i};
+                }
+                std::nth_element(sorted.begin(), sorted.begin() + topK, sorted.end(),
+                    std::greater<std::pair<float, int>>());
+                float threshold = sorted[topK - 1].first;
+                std::vector<bool> keep(vocabSize, false);
+                for (int i = 0; i < topK; i++) keep[sorted[i].second] = true;
+                for (int i = 0; i < vocabSize; i++) {
+                    if (!keep[i]) probs[i] = 0.0f;
+                }
+            }
+
+            // Renormalize
+            float sum = 0.0f;
+            for (int i = 0; i < vocabSize; i++) sum += probs[i];
+            if (sum > 0.0f) {
+                for (int i = 0; i < vocabSize; i++) probs[i] /= sum;
+            }
+
+            // Top-P filtering
+            if (topP > 0.0f && topP < 1.0f) {
+                std::vector<std::pair<float, int>> sorted(vocabSize);
+                for (int i = 0; i < vocabSize; i++) {
+                    sorted[i] = {probs[i], i};
+                }
+                std::sort(sorted.begin(), sorted.end(), std::greater<std::pair<float, int>>());
+                float cumsum = 0.0f;
+                for (int i = 0; i < vocabSize; i++) {
+                    cumsum += sorted[i].first;
+                    if (cumsum > topP) {
+                        for (int j = i + 1; j < vocabSize; j++) {
+                            probs[sorted[j].second] = 0.0f;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Renormalize again
+            sum = 0.0f;
+            for (int i = 0; i < vocabSize; i++) sum += probs[i];
+            if (sum > 0.0f) {
+                for (int i = 0; i < vocabSize; i++) probs[i] /= sum;
+            }
+
+            // Random sampling
+            std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+            float r = dist(gen);
+            float cumsum = 0.0f;
+            int token = 0;
+            for (int i = 0; i < vocabSize; i++) {
+                cumsum += probs[i];
+                if (r < cumsum) {
+                    token = i;
+                    break;
+                }
+            }
+            hostOutput[b] = token;
+        }
+        FastllmCudaCopyFromHostToDevice(cudaOutput, hostOutput.data(), batch * sizeof(int));
+    }
+#endif
 
     FastllmCudaCopyFromDeviceToHost(output, cudaOutput, batch * sizeof(int));
     DeviceSync();

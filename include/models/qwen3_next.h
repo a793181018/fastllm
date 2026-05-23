@@ -13,6 +13,30 @@
 #include <iostream>
 
 namespace fastllm {
+
+    struct PrefillProfiler {
+        bool enabled = false;
+
+        std::map<std::string, double> phaseTimes;
+        std::map<std::string, double> layerPhaseTimes;
+        std::map<std::string, double> chunkPhaseTimes;
+        std::map<std::string, double> subPhaseTimes;
+        std::map<std::string, double> layerSubPhaseTimes;
+        int currentChunk = 0;
+
+        std::chrono::system_clock::time_point phaseStart;
+        std::chrono::system_clock::time_point subPhaseStart;
+        std::string currentPhase;
+
+        void Reset();
+        void NextChunk();
+        void BeginPhase();
+        void EndPhase(const char *phase, int layer = -1);
+        void BeginSubPhase();
+        void EndSubPhase(const char *subPhase, int layer = -1);
+        std::map<std::string, double> GetFlattenedTimes() const;
+    };
+
     class Qwen3NextModel : public basellm {
     public:
         Qwen3NextModel (); // 构造函数
@@ -65,6 +89,14 @@ namespace fastllm {
         virtual std::string MakeHistory(const std::string &history, int round, const std::string &input, const std::string &output); // 根据当前回复更新history
 
         std::pair<std::vector<float>, std::vector<float>> UpdateRotaryPosEmb(float base, float factor, int seqLen = 0); // 更新位置编码
+
+        PrefillProfiler prefillProfiler;
+
+        void SetPrefillProfilerEnabled(bool enable) override;
+        bool IsPrefillProfilerEnabled() const override;
+        void ClearPrefillProfiler() override;
+        void NextPrefillChunk() override;
+        std::map<std::string, double> GetPrefillProfilerResults() const override;
 
     protected:
         RoPEType rope_type = RoPEType::BASE;

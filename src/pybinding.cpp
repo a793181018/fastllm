@@ -428,6 +428,18 @@ PYBIND11_MODULE(pyfastllm, m) {
     .def("set_kv_cache", &fastllm::SetKVCacheInCPU)
     .def("get_kv_cache", &fastllm::GetKVCacheInCPU)
     .def("set_device_map", &fastllm::SetDeviceMap)
+    .def("clear_profiler", &fastllm::ClearProfiler)
+    .def("print_profiler", &fastllm::PrintProfiler)
+    .def("enable_detailed_profiler", &fastllm::EnableDetailedProfiler)
+    .def("is_detailed_profiler_enabled", &fastllm::IsDetailedProfilerEnabled)
+    .def("get_detailed_profiler_results", [&]() {
+        auto results = fastllm::GetDetailedProfilerResults();
+        py::dict d;
+        for (const auto &kv : results) {
+            d[py::str(kv.first)] = kv.second;
+        }
+        return d;
+    })
     .def("create_llm", &fastllm::CreateLLMModelFromFile);
   m.def("std_hash", [](std::string input) -> size_t {
 		return std::hash<std::string>{}(input);
@@ -588,7 +600,18 @@ PYBIND11_MODULE(pyfastllm, m) {
     // .def("to", &pyfastllm::ToDevice);
 
   // model classes
-  py::class_<fastllm::basellm>(m, "basellm");
+  py::class_<fastllm::basellm>(m, "basellm")
+    .def("set_prefill_profiling", &fastllm::basellm::SetPrefillProfilerEnabled)
+    .def("is_prefill_profiling", &fastllm::basellm::IsPrefillProfilerEnabled)
+    .def("clear_prefill_profiler", &fastllm::basellm::ClearPrefillProfiler)
+    .def("get_prefill_profiler_results", [](fastllm::basellm &model) {
+        auto results = model.GetPrefillProfilerResults();
+        py::dict d;
+        for (const auto &kv : results) {
+            d[py::str(kv.first)] = kv.second;
+        }
+        return d;
+    });
 
   py::class_<fastllm::ChatGLMModel, fastllm::basellm>(m, "ChatGLMModel")
     .def(py::init<>())

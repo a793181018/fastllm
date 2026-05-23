@@ -1208,6 +1208,7 @@ namespace fastllm {
 #ifdef USE_CUDA
                 // FastllmCudaClearBigBuffer();
 #endif
+                model->ClearPrefillProfiler();
                 Data inputIds = Data(DataType::FLOAT32, {1, (int) ids.size()}, ids);
                 std::vector<int> ret;
 // auto st = std::chrono::system_clock::now();
@@ -1229,7 +1230,9 @@ namespace fastllm {
                     pastKeyValue1 = &model->responseContextDict.dicts[handles[0]]->pastKeyValues;
                     dictLocker.unlock();
                     auto prefillStartTime = std::chrono::system_clock::now();
+                    int chunkIdx = 0;
                     for (int st = 0; st < len; ) {
+                        SetCurrentChunk(chunkIdx);
                         int curLen = std::min(prefillChunkSize, len - st);
                         auto chunkStartTime = std::chrono::system_clock::now();
                         Data curInput, curPositionIds;
@@ -1255,7 +1258,9 @@ namespace fastllm {
                         ret = model->ForwardV2(1, curInput, curAttentionMasks,
                                                   curPositionIdsVec, curSeqLens, curPastKeyValues, generationConfigs,
                                                   tokensManager, &logits);
+                        model->NextPrefillChunk();
                         st += curLen;
+                        chunkIdx++;
                         if (model->verbose) {
                             auto chunkEndTime = std::chrono::system_clock::now();
                             float chunkSpend = GetSpan(chunkStartTime, chunkEndTime);
@@ -1290,6 +1295,16 @@ namespace fastllm {
 for (int i : seqLens) total += i;
 float spend = GetSpan(st, std::chrono::system_clock::now());
 printf("len = %d, spend = %f s. tokens / s = %f\n", (int)total, spend, (float)total / spend);*/
+
+                if (model->verbose) {
+                    auto results = model->GetPrefillProfilerResults();
+                    if (!results.empty()) {
+                        printf("[PrefillProfiler] Results:\n");
+                        for (const auto &kv : results) {
+                            printf("  %s: %.6f\n", kv.first.c_str(), kv.second);
+                        }
+                    }
+                }
 
                 forwardLocker.unlock();
                 dictLocker.lock();
