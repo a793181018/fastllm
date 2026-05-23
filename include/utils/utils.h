@@ -31,6 +31,7 @@
 #include <unistd.h>
 #endif
 
+#ifndef __CUDACC__
 #ifdef __AVX__
 #include "immintrin.h"
 #ifdef __GNUC__
@@ -39,6 +40,7 @@
     _mm256_insertf128_si256(_mm256_castsi128_si256(lo), (hi), 0x1)
 #define _mm256_set_m128(/* __m128 */ hi, /* __m128 */ lo) \
     (__m256) _mm256_insertf128_ps(_mm256_castps128_ps256(lo), (hi), 0x1)
+#endif
 #endif
 #endif
 #endif
@@ -55,7 +57,7 @@
 // Intrinsics for CPUID
 #if defined(_MSC_VER)
     #include <intrin.h> // For __cpuid, __cpuidex, _xgetbv
-#elif defined(__GNUC__) || defined(__clang__)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
     #include <cpuid.h> // For __get_cpuid, __get_cpuid_count
     #include <x86intrin.h> // For _xgetbv (usually included by cpuid.h or available)
     // GCC/Clang might not have _xgetbv as an intrinsic like MSVC,
@@ -144,7 +146,7 @@ namespace fastllm {
         bool hasAMX = false; // New flag for AMX
 
         CPUInstructInfo() {
-#ifndef __aarch64__
+#if !defined(__aarch64__) && !defined(__CUDACC__)
 #if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
             std::array<int, 4> regs; // For EAX, EBX, ECX, EDX
             
@@ -297,6 +299,10 @@ namespace fastllm {
         auto duration = std::chrono::duration_cast<std::chrono::nanoseconds> (time2 - time1);
         return double(duration.count()) * std::chrono::nanoseconds::period::num / std::chrono::nanoseconds::period::den;
     };
+
+#ifndef USE_CUDA
+    static inline void ForceDeviceSync() {}
+#endif
 
     static bool StartWith(const std::string &a, const std::string &b) {
         return a.size() >= b.size() && a.substr(0, b.size()) == b;
