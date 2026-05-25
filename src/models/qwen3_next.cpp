@@ -181,6 +181,8 @@ namespace fastllm {
         cosData.ToDevice(DataDevice::CPU);
         sinData.CopyFrom(Data(DataType::FLOAT32, { (int)this->sin.size(), (int)this->sin[0].size() }, pair.first));
         cosData.CopyFrom(Data(DataType::FLOAT32, { (int)this->cos.size(), (int)this->cos[0].size() }, pair.second));
+        sinData.ToDevice(DataDevice::CUDA);
+        cosData.ToDevice(DataDevice::CUDA);
 
         for (int i = 0; i < block_cnt; i++) {
             std::string qWeightName = "model.layers." + std::to_string(i) + ".self_attn.q_proj.weight";
@@ -288,6 +290,9 @@ namespace fastllm {
         Data tempInput, tempOutput;
         Data* sinDataPtr = &sinData;
         Data* cosDataPtr = &cosData;
+        // Ensure sin/cos data is on GPU to avoid repeated H2D copies during RoPE
+        sinData.ToDevice(DataDevice::CUDA);
+        cosData.ToDevice(DataDevice::CUDA);
 
         if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
         Embedding(inputIds, this->weight["model.embed_tokens.weight"], hiddenStates);
@@ -698,8 +703,31 @@ namespace fastllm {
                     if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_prep", i); }
 
                     if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
+                    // Pre-allocate temporary tensors for chunk loop to avoid repeated malloc/free
+                    Data q_i, k_i, v_i, decay_mask_i, k_cumdecay_i;
+                    Data v_prime, v_new, attn_inter, g_i, g_i_exp, q_i_temp;
+                    Data atv, g_i_last, g_i_last_repeat, g_i_l_temp, k_i_v_new;
+                    Data g_i_exp_last;
+
+                    q_i.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
+                    k_i.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
+                    v_i.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
+                    decay_mask_i.Expansion({key_batch_size, key_sequence_length, chunk_size, chunk_size});
+                    k_cumdecay_i.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
+                    v_prime.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
+                    v_new.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
+                    attn_inter.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
+                    g_i.Expansion({key_batch_size, key_sequence_length, chunk_size, 1});
+                    g_i_exp.Expansion({key_batch_size, key_sequence_length, chunk_size, 1});
+                    q_i_temp.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
+                    atv.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
+                    g_i_last.Expansion({key_batch_size, key_sequence_length, 1});
+                    g_i_last_repeat.Expansion({key_batch_size, key_sequence_length, chunk_size});
+                    g_i_l_temp.Expansion({key_batch_size, key_sequence_length, chunk_size, 1});
+                    k_i_v_new.Expansion({key_batch_size, key_sequence_length, key_k_head_dim, v_head_dim});
+                    g_i_exp_last.Expansion({key_batch_size, key_sequence_length, 1, 1});
+
                     for (int i = 0; i < tot_heads / chunk_size; i++) {
-                        Data q_i, k_i, v_i, decay_mask_i, k_cumdecay_i;
                         Split(qq, 2, i, i + 1, q_i);
                         Split(kk, 2, i, i + 1, k_i);
                         Split(vv, 2, i, i + 1, v_i);
@@ -707,7 +735,7 @@ namespace fastllm {
                         q_i.Resize({q_i.dims[0], q_i.dims[1], q_i.dims[3], q_i.dims[4]});
                         k_i.Resize({k_i.dims[0], k_i.dims[1], k_i.dims[3], k_i.dims[4]});
                         v_i.Resize({v_i.dims[0], v_i.dims[1], v_i.dims[3], v_i.dims[4]});
-                        
+
                         Split(decayMask, 2, i, i + 1, decay_mask_i);
                         decay_mask_i.Resize({decay_mask_i.dims[0], decay_mask_i.dims[1], decay_mask_i.dims[3], decay_mask_i.dims[4]});
 
@@ -718,12 +746,10 @@ namespace fastllm {
                         Split(k_cumdecay, 2, i, i + 1, k_cumdecay_i);
                         k_cumdecay_i.Resize({k_cumdecay_i.dims[0], k_cumdecay_i.dims[1], k_cumdecay_i.dims[3], k_cumdecay_i.dims[4]});
 
-                        Data v_prime, v_new;
                         MatMul(k_cumdecay_i, last_recurrent_state, v_prime);
                         Mul(v_prime, -1.0f, v_new);
                         AddTo(v_new, v_i);
 
-                        Data attn_inter, g_i, g_i_exp, q_i_temp;
                         Split(gg, 2, i, i + 1, g_i);
                         g_i.Resize({g_i.dims[0], g_i.dims[1], g_i.dims[3], 1});
                         Exp(g_i, g_i_exp);
@@ -731,19 +757,18 @@ namespace fastllm {
                         MulTo(q_i_temp, g_i_exp);
 
                         MatMul(q_i_temp, last_recurrent_state, attn_inter);
-                        Data atv;
                         MatMul(attn, v_new, atv);
                         AddTo(atv, attn_inter);
                         atv.Resize({atv.dims[0], atv.dims[1], 1, atv.dims[2], atv.dims[3]});
                         if (i == 0) {
                             Mul(atv, 1.0f, core_attn_out);
                         } else {
+                            Data core_attn_out_temp;
                             Mul(core_attn_out, 1.0f, core_attn_out_temp);
                             Cat(core_attn_out_temp, atv, 3, core_attn_out);
                         }
 
                         g_i.Resize({g_i.dims[0], g_i.dims[1], g_i.dims[2]});
-                        Data g_i_last, g_i_last_repeat, g_i_l_temp;
                         Split(g_i, -1, g_i.dims.back() - 1, g_i.dims.back(), g_i_last);
                         Repeat(g_i_last, -1, g_i.dims.back(), g_i_last_repeat);
                         Mul(g_i, -1.0f, g_i_l_temp);
@@ -753,10 +778,8 @@ namespace fastllm {
                         MulTo(k_i, g_i_l_temp);
                         PermuteSelf(k_i, {0, 1, 3, 2});
 
-                        Data k_i_v_new;
                         MatMul(k_i, v_new, k_i_v_new);
 
-                        Data g_i_exp_last;
                         Split(g_i_exp, 2, g_i_exp.dims[2] - 1, g_i_exp.dims[2], g_i_exp_last);
                         MulTo(last_recurrent_state, g_i_exp_last);
                         AddTo(last_recurrent_state, k_i_v_new);

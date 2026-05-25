@@ -3038,7 +3038,93 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         return ok;
     }
 
-    void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
+    // Try GGUF grouped MoE path (currently stub, falls back to per-expert path).
+    // Builds activeExpertList and routing metadata, then delegates to grouped kernel.
+    static bool TryCudaMergeMOELargeBatchGGUFGrouped(
+        Data &input, Data &output, const int32_t *indexData, const float *scoreData, int batch, int topk,
+        Data &w1, Data &w2, Data **weights, int weightsBatch, MoeGateType gateType) {
+        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GGUF_GROUPED_INDEXED")) return false;
+        if (gateType != MoeGateSwiglu || input.dims.size() == 0 || weightsBatch < 4 || (weightsBatch & 1) ||
+            indexData == nullptr || scoreData == nullptr) return false;
+        if (weights[0] != nullptr) return false; // shared expert not supported
+
+        const int hidden = input.dims.back();
+        Data *gateup = weights[2];
+        Data *down = weights[3];
+        if (gateup == nullptr || down == nullptr ||
+            gateup->dataType != DataType::DATA_GGUF_FORMAT || down->dataType != DataType::DATA_GGUF_FORMAT ||
+            gateup->dims.size() != 2 || down->dims.size() != 2 ||
+            gateup->dims[1] != hidden || gateup->dims[0] != down->dims[1] * 2 ||
+            down->dims[0] != hidden) return false;
+
+        int inter = down->dims[1];
+        int experts = weightsBatch / 2 - 1;
+        if (experts <= 0) return false;
+
+        // Build routing metadata
+        std::vector<int> expertCounts(experts, 0);
+        for (int b = 0; b < batch; b++) {
+            for (int j = 0; j < topk; j++) {
+                int expert = indexData[b * topk + j];
+                if (expert < 0 || expert >= experts) return false;
+                expertCounts[expert]++;
+            }
+        }
+
+        std::vector<int> expertStarts(experts, 0);
+        int totalTasks = 0;
+        int maxExpertTasks = 0;
+        for (int e = 0; e < experts; e++) {
+            expertStarts[e] = totalTasks;
+            totalTasks += expertCounts[e];
+            if (expertCounts[e] > maxExpertTasks) maxExpertTasks = expertCounts[e];
+        }
+        if (totalTasks <= 0 || maxExpertTasks <= 0) return false;
+
+        // Build activeExpertList (sparse grid: only experts with tokens)
+        std::vector<int> activeExperts;
+        for (int e = 0; e < experts; e++) {
+            if (expertCounts[e] > 0) activeExperts.push_back(e);
+        }
+        int numActive = (int)activeExperts.size();
+        if (numActive == 0) return false;
+
+        // Build routeRows and routeScales
+        std::vector<int> offsets = expertStarts;
+        std::vector<int> routeRows(totalTasks);
+        std::vector<float> routeScales(totalTasks);
+        std::vector<int> routePositions((size_t)batch * topk);
+        for (int b = 0; b < batch; b++) {
+            for (int j = 0; j < topk; j++) {
+                int expert = indexData[b * topk + j];
+                int pos = offsets[expert]++;
+                routeRows[pos] = b;
+                routeScales[pos] = scoreData[b * topk + j];
+                routePositions[b * topk + j] = pos;
+            }
+        }
+
+        // Call grouped kernel (currently stub, returns false)
+        bool ok = false;
+        if (input.dataType == DataType::FLOAT16) {
+            ok = FastllmCudaHalfMergeMOEGGUFGroupedIndexed(
+                input, w1, w2, output, weights, weightsBatch,
+                routeRows.data(), routeScales.data(), routePositions.data(),
+                expertStarts.data(), expertCounts.data(),
+                batch, topk, totalTasks, maxExpertTasks, hidden, inter,
+                activeExperts);
+        } else if (input.dataType == DataType::BFLOAT16) {
+            ok = FastllmCudaBFloat16MergeMOEGGUFGroupedIndexed(
+                input, w1, w2, output, weights, weightsBatch,
+                routeRows.data(), routeScales.data(), routePositions.data(),
+                expertStarts.data(), expertCounts.data(),
+                batch, topk, totalTasks, maxExpertTasks, hidden, inter,
+                activeExperts);
+        }
+        return ok;
+    }
+
+    void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
                         Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch) {
 // static std::map<std::string, float> mergeMoeTimeCnt;
 // auto st = std::chrono::system_clock::now();
@@ -3144,6 +3230,12 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 if (CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GROUPED_INDEXED") &&
                     TryCudaMergeMOELargeBatchFp8Grouped(input, output, indexData, scoreData, batch, topk,
                                                         w1, w2, weights, weightsBatch, sharedScale, gateType)) {
+                    return;
+                }
+
+                // Try GGUF grouped path (sparse grid optimization for GGUF Q5_K weights)
+                if (TryCudaMergeMOELargeBatchGGUFGrouped(input, output, indexData, scoreData, batch, topk,
+                                                          w1, w2, weights, weightsBatch, gateType)) {
                     return;
                 }
 
