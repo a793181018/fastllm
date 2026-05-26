@@ -3043,7 +3043,6 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
     static bool TryCudaMergeMOELargeBatchGGUFGrouped(
         Data &input, Data &output, const int32_t *indexData, const float *scoreData, int batch, int topk,
         Data &w1, Data &w2, Data **weights, int weightsBatch, MoeGateType gateType) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GGUF_GROUPED_INDEXED")) return false;
         if (gateType != MoeGateSwiglu || input.dims.size() == 0 || weightsBatch < 4 || (weightsBatch & 1) ||
             indexData == nullptr || scoreData == nullptr) return false;
         if (weights[0] != nullptr) return false; // shared expert not supported
@@ -3124,6 +3123,19 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         return ok;
     }
 
+    static inline void MoeSyncSwitch(const char* name) {
+        if (g_moeProfilerCtx.accumTimes) {
+            ForceDeviceSync();
+            g_moeProfilerCtx.SwitchSubPhase(name);
+        }
+    }
+    static inline void MoeSyncEnd() {
+        if (g_moeProfilerCtx.accumTimes) {
+            ForceDeviceSync();
+            g_moeProfilerCtx.EndSubPhase();
+        }
+    }
+
     void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
                         Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch) {
 // static std::map<std::string, float> mergeMoeTimeCnt;
@@ -3139,6 +3151,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             }
         }
         output.Allocate();
+        MoeSyncSwitch("moe_allocate");
 // ForceDeviceSync(); mergeMoeTimeCnt["allocate"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
         {
             int batch = input.dims[0];
@@ -3199,6 +3212,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 }
                 v.back() = (std::make_pair(0, sharedScale));
 // ForceDeviceSync(); mergeMoeTimeCnt["get_experts"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
+                MoeSyncSwitch("moe_expert_loop");
                 for (int j = 0; j < v.size(); j++) {
                     int idx = v[j].first;
                     float value = v[j].second;
@@ -3206,6 +3220,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                         continue;
                     }
 
+                    MoeSyncSwitch("moe_gate_up");
                     DoCudaLinearReshape(input, *weights[idx * 2], w3);
                     DoCudaLinear(input, *weights[idx * 2], *GetEmptyData(), w3);
 // ForceDeviceSync(); mergeMoeTimeCnt["linear1"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
@@ -3213,6 +3228,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                     ApplyCudaMoeGate(w3, w1, gateType);
 // ForceDeviceSync(); mergeMoeTimeCnt["swiglu"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
 
+                    MoeSyncSwitch("moe_down_proj");
                     DoCudaLinearReshape(w1, *weights[idx * 2 + 1], w2);
                     DoCudaLinear(w1, *weights[idx * 2 + 1], *GetEmptyData(), w2);
 // ForceDeviceSync(); mergeMoeTimeCnt["linear2"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
@@ -3225,6 +3241,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                     }
 // ForceDeviceSync(); mergeMoeTimeCnt["mul_add"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
                 }
+                MoeSyncEnd();
             } else {
 
                 if (CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GROUPED_INDEXED") &&
@@ -3240,7 +3257,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 }
 
                 FastllmCudaMemset0(output.cudaData, output.GetBytes());
-                
+                MoeSyncSwitch("moe_setup");
+
                 // 计算最大专家数量
                 int maxExpert = 0;
                 for (int i = 0; i < n; i++) {
@@ -3275,6 +3293,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                     }
                 }
 // ForceDeviceSync(); mergeMoeTimeCnt["get_experts"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
+                MoeSyncSwitch("moe_index_copy");
 
                 int *cudaIndex = (int*)FastllmCudaMalloc(indexVec2.size() * sizeof(int));
 // ForceDeviceSync(); mergeMoeTimeCnt["malloc_index"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
@@ -3283,6 +3302,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 float *cudaScales = (float*)FastllmCudaMalloc(scales.size() * sizeof(float));
                 FastllmCudaCopyFromHostToDevice(cudaScales, scales.data(), scales.size() * sizeof(float));
 // ForceDeviceSync(); mergeMoeTimeCnt["copy_index"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
+                MoeSyncSwitch("moe_temp_alloc");
 
                 Data tempInput, tempMiddle, tempSwiglu, tempOutput;
                 tempInput.Resize(input.dims);
@@ -3305,23 +3325,27 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 tempOutput.ToDevice(output.dataDevice);
                 tempOutput.Allocate();
 // ForceDeviceSync(); mergeMoeTimeCnt["alloc_data"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
+                MoeSyncSwitch("moe_expert_loop");
 
                 for (int i = 0; i < expertTasks.size(); i++) {
                     if (expertTasks[i].size() == 0 || weights[i * 2] == nullptr) {
                         continue;
                     }
+                    g_moeProfilerCtx.RecordExpertTokens((int)expertTasks[i].size());
 // ForceDeviceSync(); mergeMoeTimeCnt["expert_start"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
 
                     tempInput.Resize({(int)expertTasks[i].size(), tempInput.dims[1]});
+                    MoeSyncSwitch("moe_pick_input");
                     FastllmCudaPickInput (
-                        (uint8_t*)input.cudaData, 
-                        (uint8_t*)tempInput.cudaData, 
-                        expertTasks[i].size(), 
-                        GetDataBytes(input.dataType, 1, input.dims[1]), 
+                        (uint8_t*)input.cudaData,
+                        (uint8_t*)tempInput.cudaData,
+                        expertTasks[i].size(),
+                        GetDataBytes(input.dataType, 1, input.dims[1]),
                         cudaIndex + startIdx[i]
                     );
 // ForceDeviceSync(); mergeMoeTimeCnt["pick_input"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
 
+                    MoeSyncSwitch("moe_gate_up");
                     DoCudaLinearReshape(tempInput, *weights[i * 2], tempMiddle);
                     DoCudaLinear(tempInput, *weights[i * 2], *GetEmptyData(), tempMiddle);
 // ForceDeviceSync(); mergeMoeTimeCnt["linear1"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
@@ -3329,17 +3353,19 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                     ApplyCudaMoeGate(tempMiddle, tempSwiglu, gateType);
 // ForceDeviceSync(); mergeMoeTimeCnt["swiglu"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
 
+                    MoeSyncSwitch("moe_down_proj");
                     DoCudaLinearReshape(tempSwiglu, *weights[i * 2 + 1], tempOutput);
                     DoCudaLinear(tempSwiglu, *weights[i * 2 + 1], *GetEmptyData(), tempOutput);
 // ForceDeviceSync(); mergeMoeTimeCnt["linear2"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
 
+                    MoeSyncSwitch("moe_scatter");
                     FastllmCudaPickOutput (
-                        (uint8_t*)tempOutput.cudaData, 
-                        (uint8_t*)output.cudaData, 
-                        expertTasks[i].size(), 
-                        output.dims[1], 
+                        (uint8_t*)tempOutput.cudaData,
+                        (uint8_t*)output.cudaData,
+                        expertTasks[i].size(),
+                        output.dims[1],
                         cudaIndex + startIdx[i],
-                        cudaScales + startIdx[i], 
+                        cudaScales + startIdx[i],
                         output.dataType
                     );
 // ForceDeviceSync(); mergeMoeTimeCnt["pick_output"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
@@ -3348,6 +3374,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 FastllmCudaFree(cudaIndex);
                 FastllmCudaFree(cudaScales);
 // ForceDeviceSync(); mergeMoeTimeCnt["free"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
+                MoeSyncEnd();
             }
         }
 // float totalTime = 0.0f;

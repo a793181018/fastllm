@@ -290,9 +290,10 @@ namespace fastllm {
         Data tempInput, tempOutput;
         Data* sinDataPtr = &sinData;
         Data* cosDataPtr = &cosData;
-        // Ensure sin/cos data is on GPU to avoid repeated H2D copies during RoPE
+        // Ensure sin/cos/pos data is on GPU to avoid repeated H2D copies during RoPE
         sinData.ToDevice(DataDevice::CUDA);
         cosData.ToDevice(DataDevice::CUDA);
+        const_cast<Data&>(positionIds).ToDevice(DataDevice::CUDA);
 
         if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
         Embedding(inputIds, this->weight["model.embed_tokens.weight"], hiddenStates);
@@ -703,31 +704,8 @@ namespace fastllm {
                     if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_prep", i); }
 
                     if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
-                    // Pre-allocate temporary tensors for chunk loop to avoid repeated malloc/free
-                    Data q_i, k_i, v_i, decay_mask_i, k_cumdecay_i;
-                    Data v_prime, v_new, attn_inter, g_i, g_i_exp, q_i_temp;
-                    Data atv, g_i_last, g_i_last_repeat, g_i_l_temp, k_i_v_new;
-                    Data g_i_exp_last;
-
-                    q_i.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
-                    k_i.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
-                    v_i.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
-                    decay_mask_i.Expansion({key_batch_size, key_sequence_length, chunk_size, chunk_size});
-                    k_cumdecay_i.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
-                    v_prime.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
-                    v_new.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
-                    attn_inter.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
-                    g_i.Expansion({key_batch_size, key_sequence_length, chunk_size, 1});
-                    g_i_exp.Expansion({key_batch_size, key_sequence_length, chunk_size, 1});
-                    q_i_temp.Expansion({key_batch_size, key_sequence_length, chunk_size, key_k_head_dim});
-                    atv.Expansion({key_batch_size, key_sequence_length, chunk_size, v_head_dim});
-                    g_i_last.Expansion({key_batch_size, key_sequence_length, 1});
-                    g_i_last_repeat.Expansion({key_batch_size, key_sequence_length, chunk_size});
-                    g_i_l_temp.Expansion({key_batch_size, key_sequence_length, chunk_size, 1});
-                    k_i_v_new.Expansion({key_batch_size, key_sequence_length, key_k_head_dim, v_head_dim});
-                    g_i_exp_last.Expansion({key_batch_size, key_sequence_length, 1, 1});
-
                     for (int i = 0; i < tot_heads / chunk_size; i++) {
+                        Data q_i, k_i, v_i, decay_mask_i, k_cumdecay_i;
                         Split(qq, 2, i, i + 1, q_i);
                         Split(kk, 2, i, i + 1, k_i);
                         Split(vv, 2, i, i + 1, v_i);
@@ -739,17 +717,24 @@ namespace fastllm {
                         Split(decayMask, 2, i, i + 1, decay_mask_i);
                         decay_mask_i.Resize({decay_mask_i.dims[0], decay_mask_i.dims[1], decay_mask_i.dims[3], decay_mask_i.dims[4]});
 
+                        if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                         MatMulTransB(q_i, k_i, attn);
                         MulTo(attn, decay_mask_i);
                         CausalMask(attn, 1, 0.0f);
+                        if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_qk_attn", i); }
 
                         Split(k_cumdecay, 2, i, i + 1, k_cumdecay_i);
                         k_cumdecay_i.Resize({k_cumdecay_i.dims[0], k_cumdecay_i.dims[1], k_cumdecay_i.dims[3], k_cumdecay_i.dims[4]});
 
+                        if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
+                        Data v_prime, v_new;
                         MatMul(k_cumdecay_i, last_recurrent_state, v_prime);
                         Mul(v_prime, -1.0f, v_new);
                         AddTo(v_new, v_i);
+                        if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_value_correction", i); }
 
+                        if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
+                        Data attn_inter, g_i, g_i_exp, q_i_temp;
                         Split(gg, 2, i, i + 1, g_i);
                         g_i.Resize({g_i.dims[0], g_i.dims[1], g_i.dims[3], 1});
                         Exp(g_i, g_i_exp);
@@ -757,6 +742,7 @@ namespace fastllm {
                         MulTo(q_i_temp, g_i_exp);
 
                         MatMul(q_i_temp, last_recurrent_state, attn_inter);
+                        Data atv;
                         MatMul(attn, v_new, atv);
                         AddTo(atv, attn_inter);
                         atv.Resize({atv.dims[0], atv.dims[1], 1, atv.dims[2], atv.dims[3]});
@@ -767,8 +753,11 @@ namespace fastllm {
                             Mul(core_attn_out, 1.0f, core_attn_out_temp);
                             Cat(core_attn_out_temp, atv, 3, core_attn_out);
                         }
+                        if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_inter_attn", i); }
 
+                        if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
                         g_i.Resize({g_i.dims[0], g_i.dims[1], g_i.dims[2]});
+                        Data g_i_last, g_i_last_repeat, g_i_l_temp;
                         Split(g_i, -1, g_i.dims.back() - 1, g_i.dims.back(), g_i_last);
                         Repeat(g_i_last, -1, g_i.dims.back(), g_i_last_repeat);
                         Mul(g_i, -1.0f, g_i_l_temp);
@@ -778,11 +767,14 @@ namespace fastllm {
                         MulTo(k_i, g_i_l_temp);
                         PermuteSelf(k_i, {0, 1, 3, 2});
 
+                        Data k_i_v_new;
                         MatMul(k_i, v_new, k_i_v_new);
 
+                        Data g_i_exp_last;
                         Split(g_i_exp, 2, g_i_exp.dims[2] - 1, g_i_exp.dims[2], g_i_exp_last);
                         MulTo(last_recurrent_state, g_i_exp_last);
                         AddTo(last_recurrent_state, k_i_v_new);
+                        if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("chunk_state_update", i); }
                     }
 
                     core_attn_out.Reshape({core_attn_out.dims[0], core_attn_out.dims[1], -1, core_attn_out.dims.back()});
@@ -863,13 +855,38 @@ namespace fastllm {
                 ApplyDeviceMap(this->moeDeviceMap, i + 1, block_cnt);
                 if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("select_expert", i); }
                 if (prefillProfiler.enabled) { prefillProfiler.BeginSubPhase(); }
-                MergeMOE (
-                        attenInput, expertIndex, expertScore,
-                        weights[i], biass[i],
-                        w1, w2, w3, tempInput, tempOutput,
-                        1.0f,
-                        moeFinal, i
-                );
+                {
+                    std::map<std::string, double> moeAccum;
+                    auto savedCtx = g_moeProfilerCtx;
+                    g_moeProfilerCtx.accumTimes = &moeAccum;
+                    g_moeProfilerCtx.currentSubPhase = nullptr;
+                    g_moeProfilerCtx.ResetStats();
+                    MergeMOE (
+                            attenInput, expertIndex, expertScore,
+                            weights[i], biass[i],
+                            w1, w2, w3, tempInput, tempOutput,
+                            1.0f,
+                            moeFinal, i
+                    );
+                    g_moeProfilerCtx.EndSubPhase();
+                    // Collect MoE expert token stats before restoring context
+                    int moeCalls = g_moeProfilerCtx.moeExpertCalls;
+                    int moeSmallCalls = g_moeProfilerCtx.moeSmallExpertCalls;
+                    double moeTotalTok = g_moeProfilerCtx.moeTotalTokens;
+                    g_moeProfilerCtx = savedCtx;
+                    // Merge MoE sub-phase results and token stats into the model profiler
+                    for (const auto& kv : moeAccum) {
+                        prefillProfiler.subPhaseTimes[kv.first] += kv.second;
+                        prefillProfiler.layerSubPhaseTimes["L" + std::to_string(i) + "." + kv.first] += kv.second;
+                    }
+                    // Accumulate MoE expert token stats across layers (for GPU utilization analysis)
+                    if (moeCalls > 0) {
+                        prefillProfiler.phaseTimes["stats.moe_expert_calls"] += moeCalls;
+                        prefillProfiler.phaseTimes["stats.moe_small_expert_calls"] += moeSmallCalls;
+                        prefillProfiler.phaseTimes["stats.moe_total_tokens"] += moeTotalTok;
+                        prefillProfiler.phaseTimes["stats.moe_layers"]++;
+                    }
+                }
                 if (prefillProfiler.enabled) { prefillProfiler.EndSubPhase("merge_moe", i); }
                 if (prefillProfiler.enabled) { prefillProfiler.EndPhase("moe_expert_compute", i); }
 
@@ -1303,6 +1320,11 @@ namespace fastllm {
                 if (prefillProfiler.enabled) { prefillProfiler.BeginPhase(); }
                 if (weight.weight.find("model.layers." + std::to_string(i) + ".mlp.experts.0.gateup_proj.weight") != weight.weight.end()
                     && CanRunMergeMOE(attenInput, biass[i])) {
+                    std::map<std::string, double> moeAccum;
+                    auto savedCtx = g_moeProfilerCtx;
+                    g_moeProfilerCtx.accumTimes = &moeAccum;
+                    g_moeProfilerCtx.currentSubPhase = nullptr;
+                    g_moeProfilerCtx.ResetStats();
                     MergeMOE (
                         attenInput, expertIndex, expertScore,
                         weights[i], biass[i],
@@ -1310,8 +1332,25 @@ namespace fastllm {
                         1.0f,
                         moeFinal, i
                     );
+                    g_moeProfilerCtx.EndSubPhase();
+                    int moeCalls2 = g_moeProfilerCtx.moeExpertCalls;
+                    int moeSmallCalls2 = g_moeProfilerCtx.moeSmallExpertCalls;
+                    double moeTotalTok2 = g_moeProfilerCtx.moeTotalTokens;
+                    g_moeProfilerCtx = savedCtx;
+                    for (const auto& kv : moeAccum) {
+                        if (prefillProfiler.enabled) {
+                            prefillProfiler.subPhaseTimes[kv.first] += kv.second;
+                            prefillProfiler.layerSubPhaseTimes["L" + std::to_string(i) + "." + kv.first] += kv.second;
+                        }
+                    }
+                    if (prefillProfiler.enabled && moeCalls2 > 0) {
+                        prefillProfiler.phaseTimes["stats.moe_expert_calls"] += moeCalls2;
+                        prefillProfiler.phaseTimes["stats.moe_small_expert_calls"] += moeSmallCalls2;
+                        prefillProfiler.phaseTimes["stats.moe_total_tokens"] += moeTotalTok2;
+                        prefillProfiler.phaseTimes["stats.moe_layers"]++;
+                    }
                 } else {
-                    Data &bias = weight[gateBiasName];                  
+                    Data &bias = weight[gateBiasName];
                     ToDataType(routerLogits, DataType::FLOAT32);
                     routerLogits.ToDevice(DataDevice::CPU);
                     float *cpuRouterLogits = (float*)routerLogits.cpuData;

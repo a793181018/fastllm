@@ -595,7 +595,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     return dm5f.x*sumf_d - dm5f.y*sumf_m;
 #else
     // P100 (CC 6.0) optimized path: use half2 FMA instead of software-emulated DP4A
-    // P100 has no DP4A hardware, and FP16 ops run at 2x FP32 throughput on CUDA cores
+    // P100 has no DP4A hardware; half2 FMA runs at 2x float throughput on this arch
     const float2 dm5f = __half22float2(dm5);
     half2 sum2 = __float2half2_rn(0.0f);
 
@@ -605,7 +605,6 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const float q5_scale = dm5f.x * (float)sc[i];
         const float q5_bias  = dm5f.y * (float)m[i];
 
-        // Extract 4 Q5_K values from vl/vh (5-bit each, packed in ints)
         const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
         const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
         const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
@@ -618,7 +617,6 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int8_t * q8_0 = (const int8_t *)&u[2*i+0];
         const int8_t * q8_1 = (const int8_t *)&u[2*i+1];
 
-        // Process 4 elements from q5_0/q8_0 as 2 half2 FMA pairs
         half2 q5_a = __halves2half2(
             __float2half(q5_scale * (float)(int)q5_0[0] - q5_bias),
             __float2half(q5_scale * (float)(int)q5_0[1] - q5_bias));
@@ -635,7 +633,6 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
             __float2half(d8i * (float)(int)q8_0[3]));
         sum2 = __hfma2(q5_b, q8_b, sum2);
 
-        // Process 4 elements from q5_1/q8_1 as 2 half2 FMA pairs
         half2 q5_c = __halves2half2(
             __float2half(q5_scale * (float)(int)q5_1[0] - q5_bias),
             __float2half(q5_scale * (float)(int)q5_1[1] - q5_bias));
@@ -2489,6 +2486,212 @@ static size_t FastllmMoeGGUFQ8Bytes(int rows, int cols) {
     return (size_t)rows * (cols / QK8_1) * sizeof(block_q8_1);
 }
 
+// ---- FP16 × Q5_K GEMV (eliminates Q8_1 re-quantization of SwiGLU output) ----
+
+// Lightweight Q5_K block struct (same layout as block_q5_K from gguf.h)
+struct MoeQ5KBlockLocal {
+    half d;
+    half dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+// Extract scale and min from packed scales array (same logic as get_scale_min_k4)
+static __device__ __forceinline__ void moe_get_scale_min(int j, const uint8_t *scales, uint8_t &d, uint8_t &m) {
+    if (j < 4) {
+        d = scales[j] & 63;
+        m = scales[j + 4] & 63;
+    } else {
+        d = (scales[j+4] & 0xF) | ((scales[j-4] >> 6) << 4);
+        m = (scales[j+4] >>  4) | ((scales[j-0] >> 6) << 4);
+    }
+}
+
+// ---- Phase 2: Batched Expert MatMul Kernels ----
+
+// GateUp batched kernel: all experts' gateup projections in one launch
+// Grid: (inter*2/256, topk), block: 256 threads
+// Each thread processes one output element for one expert
+template <typename T>
+__global__ void FastllmMoeGGUFBatchedGateUpKernel(
+    const block_q8_1 * __restrict__ q8Input,    // [1][hidden/QK8_1] Q8_1 input (shared by all experts)
+    uint8_t ** __restrict__ gateupPtrs,          // [topk] device pointers to weight data
+    T * __restrict__ output,                     // [topk][inter*2] output
+    int topk, int hidden, int inter2) {          // inter2 = inter * 2
+
+    int outIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    int expertIdx = blockIdx.y;
+    if (expertIdx >= topk || outIdx >= inter2) return;
+
+    uint8_t *weightPtr = gateupPtrs[expertIdx];
+    if (weightPtr == nullptr) return;
+
+    const MoeQ5KBlockLocal *wBlock = (const MoeQ5KBlockLocal *)weightPtr;
+    int blocksPerRow = hidden / QK_K;
+    const MoeQ5KBlockLocal *wRow = wBlock + outIdx * blocksPerRow;
+
+    float sum = 0.0f;
+    for (int bk = 0; bk < blocksPerRow; bk++) {
+        const MoeQ5KBlockLocal *block = wRow + bk;
+        float d = __half2float(block->d);
+        float dmin = __half2float(block->dmin);
+        const uint8_t *ql = block->qs;
+        const uint8_t *qh = block->qh;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+
+        #pragma unroll
+        for (int j = 0; j < QK_K; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            moe_get_scale_min(is + 0, block->scales, sc0, m0);
+            moe_get_scale_min(is + 1, block->scales, sc1, m1);
+            float d_sc0 = d * sc0, d_sc1 = d * sc1;
+            float m0_val = dmin * m0, m1_val = dmin * m1;
+
+            // Q8_1 block for this group
+            const block_q8_1 *bq8_0 = q8Input + bk * (QK_K / QK8_1) + (j / 32);
+            const block_q8_1 *bq8_1 = q8Input + bk * (QK_K / QK8_1) + (j / 32) + 1;
+            float d8_0 = __half2float(bq8_0->ds.x);
+            float d8_1 = __half2float(bq8_1->ds.x);
+
+            #pragma unroll
+            for (int l = 0; l < 32; l++) {
+                float q5_0 = d_sc0 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m0_val;
+                sum += q5_0 * ((float)(int8_t)bq8_0->qs[l] * d8_0);
+                float q5_1 = d_sc1 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m1_val;
+                sum += q5_1 * ((float)(int8_t)bq8_1->qs[l] * d8_1);
+            }
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    output[(size_t)expertIdx * inter2 + outIdx] = (T)sum;
+}
+
+// DownProj batched kernel: all experts' down projections in one launch
+// Grid: (hidden/256, topk), block: 256 threads
+// Each thread processes one output element for one expert
+template <typename T>
+__global__ void FastllmMoeGGUFBatchedDownKernel(
+    const T * __restrict__ activation,           // [topk][inter] FP16/BF16 activation per expert
+    uint8_t ** __restrict__ downPtrs,            // [topk] device pointers to weight data
+    T * __restrict__ output,                     // [topk][hidden] output
+    int topk, int inter, int hidden) {
+
+    int outIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    int expertIdx = blockIdx.y;
+    if (expertIdx >= topk || outIdx >= hidden) return;
+
+    uint8_t *weightPtr = downPtrs[expertIdx];
+    if (weightPtr == nullptr) return;
+
+    const T *act = activation + (size_t)expertIdx * inter;
+    const MoeQ5KBlockLocal *wBlock = (const MoeQ5KBlockLocal *)weightPtr;
+    int blocksPerRow = inter / QK_K;
+    const MoeQ5KBlockLocal *wRow = wBlock + outIdx * blocksPerRow;
+
+    float sum = 0.0f;
+    for (int bk = 0; bk < blocksPerRow; bk++) {
+        const MoeQ5KBlockLocal *block = wRow + bk;
+        float d = __half2float(block->d);
+        float dmin = __half2float(block->dmin);
+        const uint8_t *ql = block->qs;
+        const uint8_t *qh = block->qh;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        int base = bk * QK_K;
+
+        #pragma unroll
+        for (int j = 0; j < QK_K; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            moe_get_scale_min(is + 0, block->scales, sc0, m0);
+            moe_get_scale_min(is + 1, block->scales, sc1, m1);
+            float d_sc0 = d * sc0, d_sc1 = d * sc1;
+            float m0_val = dmin * m0, m1_val = dmin * m1;
+
+            #pragma unroll
+            for (int l = 0; l < 32; l++) {
+                float q5_0 = d_sc0 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m0_val;
+                sum += q5_0 * (float)act[base + j + l];
+                float q5_1 = d_sc1 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m1_val;
+                sum += q5_1 * (float)act[base + j + 32 + l];
+            }
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    output[(size_t)expertIdx * hidden + outIdx] = (T)sum;
+}
+
+// FP16/BF16 activation × Q5_K weight → output (single row matvec, no Q8_1 intermediate)
+// Replaces the Q8_1 re-quantization + ggml_cuda_op_mul_mat_vec_q_impl path for MoE down_proj.
+// (Kept for reference; Phase 2 uses batched version above instead)
+template <typename T>
+__global__ void FastllmMoeGGUFFp16GEMVKernel(
+    const T * __restrict__ activation,           // [cols] one row of FP16/BF16 activation
+    const MoeQ5KBlockLocal * __restrict__ weight, // Q5_K weight [cols/QK_K * rows/QK_K]
+    T * __restrict__ output,                     // [rows]
+    int rows, int cols) {
+
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+
+    int blocksPerRow = cols / QK_K;
+    const MoeQ5KBlockLocal *wRow = weight + r * blocksPerRow;
+
+    float sum = 0.0f;
+    for (int bk = 0; bk < blocksPerRow; bk++) {
+        const MoeQ5KBlockLocal *block = wRow + bk;
+        float d = __half2float(block->d);
+        float dmin = __half2float(block->dmin);
+        const uint8_t *ql = block->qs;
+        const uint8_t *qh = block->qh;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        int base = bk * QK_K;
+
+        #pragma unroll
+        for (int j = 0; j < QK_K; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            moe_get_scale_min(is + 0, block->scales, sc0, m0);
+            moe_get_scale_min(is + 1, block->scales, sc1, m1);
+            float d_sc0 = d * sc0, d_sc1 = d * sc1;
+            float m0_val = dmin * m0, m1_val = dmin * m1;
+
+            #pragma unroll
+            for (int l = 0; l < 32; l++) {
+                // Q5_K value 0: d*sc0*(low_nibble + high_bit*16) - dmin*m0
+                float q5_0 = d_sc0 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m0_val;
+                sum += q5_0 * (float)activation[base + j + l];
+                // Q5_K value 1: d*sc1*(high_nibble + high_bit*16) - dmin*m1
+                float q5_1 = d_sc1 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m1_val;
+                sum += q5_1 * (float)activation[base + j + 32 + l];
+            }
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    output[r] = (T)(sum);
+}
+
+// Host wrapper: FP16/BF16 activation × Q5_K weight matrix, 1-row matvec
+template <typename T>
+static void FastllmMoeGGUFDownFp16(
+    const T *activation, const MoeQ5KBlockLocal *weight,
+    T *output, int rows, int cols) {
+    int threads = 256;
+    int blocks = (rows + threads - 1) / threads;
+    FastllmMoeGGUFFp16GEMVKernel<T><<<blocks, threads>>>(
+        activation, weight, output, rows, cols);
+}
+
 template <typename T>
 static void FastllmMoeGGUFMatMulQ8(ggml_type type, const void *weight, const block_q8_1 *q8Input,
                                    T *output, int m, int k) {
@@ -2566,19 +2769,35 @@ static bool FastllmCudaTypedMergeMOEGGUFBatch1(const fastllm::Data &input, fastl
     block_q8_1 *q8Input = (block_q8_1*)FastllmCudaMalloc(FastllmMoeGGUFQ8Bytes(1, hidden));
     quantize_row_q8_1_cuda(cudaInput, q8Input, hidden, 1, 1, hidden, GGML_TYPE_Q8_1, nullptr);
 
-    for (int j = 0; j < topk; j++) {
-        FastllmMoeGGUFMatMulQ8((ggml_type)gateups[j]->ggmlType, gateups[j]->cudaData, q8Input,
-                               cudaGate + (size_t)j * inter * 2, hidden, inter * 2);
+    // Phase 2: Batched gate-up projection — all experts in one kernel launch
+    // Build device array of weight pointers
+    {
+        uint8_t **d_gateupPtrs = (uint8_t**)FastllmCudaMalloc((size_t)topk * sizeof(uint8_t*));
+        for (int j = 0; j < topk; j++) {
+            uint8_t *ptr = (uint8_t*)gateups[j]->cudaData;
+            cudaMemcpy(d_gateupPtrs + j, &ptr, sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        }
+        int tilesOut = (inter * 2 + 255) / 256;
+        dim3 gateGrid(tilesOut, topk);
+        FastllmMoeGGUFBatchedGateUpKernel<T><<<gateGrid, 256>>>(
+            q8Input, d_gateupPtrs, cudaGate, topk, hidden, inter);
+        FastllmCudaFree(d_gateupPtrs);
     }
 
     FastllmCudaSwiglu(gateOutput, w1);
 
-    block_q8_1 *q8W1 = (block_q8_1*)FastllmCudaMalloc(FastllmMoeGGUFQ8Bytes(topk, inter));
-    quantize_row_q8_1_cuda(cudaW1, q8W1, inter, topk, 1, inter, GGML_TYPE_Q8_1, nullptr);
-    for (int j = 0; j < topk; j++) {
-        FastllmMoeGGUFMatMulQ8((ggml_type)downs[j]->ggmlType, downs[j]->cudaData,
-                               q8W1 + (size_t)j * (inter / QK8_1),
-                               cudaDown + (size_t)j * hidden, inter, hidden);
+    // Phase 2: Batched down projection — all experts in one kernel launch
+    {
+        uint8_t **d_downPtrs = (uint8_t**)FastllmCudaMalloc((size_t)topk * sizeof(uint8_t*));
+        for (int j = 0; j < topk; j++) {
+            uint8_t *ptr = (uint8_t*)downs[j]->cudaData;
+            cudaMemcpy(d_downPtrs + j, &ptr, sizeof(uint8_t*), cudaMemcpyHostToDevice);
+        }
+        int tilesOut = (hidden + 255) / 256;
+        dim3 downGrid(tilesOut, topk);
+        FastllmMoeGGUFBatchedDownKernel<T><<<downGrid, 256>>>(
+            cudaW1, d_downPtrs, cudaDown, topk, inter, hidden);
+        FastllmCudaFree(d_downPtrs);
     }
 
     const float *cudaScores = scores;
@@ -2599,7 +2818,6 @@ static bool FastllmCudaTypedMergeMOEGGUFBatch1(const fastllm::Data &input, fastl
     if (ownedCudaScores != nullptr) {
         FastllmCudaFree(ownedCudaScores);
     }
-    FastllmCudaFree(q8W1);
     FastllmCudaFree(q8Input);
     return true;
 }
