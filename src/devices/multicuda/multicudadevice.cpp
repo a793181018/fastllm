@@ -3957,7 +3957,7 @@ auto st = std::chrono::system_clock::now();
         int gpuId, gpuCount;
         Data *input; Data *w1; Data *accum;
         Data &output;
-        Data **weights;  // DoCudaMergeMOE-format: [0]=shared_gateup, [1]=shared_down, [2]=e0_gateup, [3]=e0_down, ...
+        Data **weights;  // DoCudaMergeMOE-format
         const int *routeRows; const float *routeScales; const int *routePositions;
         const int *expertStarts; const int *expertCounts;
         int batch, topk, totalTasks, maxExpertTasks, hidden, inter;
@@ -3983,17 +3983,37 @@ auto st = std::chrono::system_clock::now();
         void Run() {
             FastllmCudaSetDevice(deviceId);
 
-            // Build per-GPU weight vectors for the sharded function.
-            // The sharded function expects: weightsBatch = (numExperts+1)*2
-            // weights[0],weights[1] = placeholder (nullptr, not used since shared expert
-            // is handled separately by the model), weights[(n+1)*2] = expert n gateup.
-            // We build curWeights as a copy of the original weights pointer array.
+            // Build per-GPU weight vector. Each weight's cudaData may be on a
+            // different GPU, so we create local copies via P2P memcpy.
             int numExperts = (int)activeExperts.size() > 0 ? (activeExperts.back() + 1) : 0;
             int wBatch = (numExperts + 1) * 2;
-            std::vector<Data*> curWeights(wBatch, nullptr);
-            // Copy all expert weights at the correct positions
+
+            // Per-GPU weight copies (we own these Data objects)
+            std::vector<Data> localWeights(wBatch);
+            std::vector<Data*> weightPtrs(wBatch, nullptr);
             for (int i = 0; i < wBatch && i < 2000; i++) {
-                curWeights[i] = weights[i];
+                if (weights[i] != nullptr && weights[i]->cudaData != nullptr) {
+                    Data &src = *weights[i];
+                    localWeights[i].dataType = src.dataType;
+                    localWeights[i].ggmlType = src.ggmlType;
+                    localWeights[i].dims = src.dims;
+                    localWeights[i].dataDevice = DataDevice::CUDA;
+                    localWeights[i].Allocate(false);
+
+                    // Copy weight data from source GPU to local GPU
+                    int srcDevice = GetPointerDeviceId(src.cudaData);
+                    if (srcDevice != deviceId) {
+                        FastllmCudaMemcpyBetweenDevices(
+                            deviceId, localWeights[i].cudaData,
+                            srcDevice, src.cudaData,
+                            src.GetBytes());
+                    } else {
+                        FastllmCudaCopyFromDeviceToDevice(
+                            localWeights[i].cudaData, src.cudaData,
+                            src.GetBytes());
+                    }
+                    weightPtrs[i] = &localWeights[i];
+                }
             }
 
             // w1 will hold partial swiglu output [totalTasks, interSlice]
@@ -4012,7 +4032,7 @@ auto st = std::chrono::system_clock::now();
             if (input->dataType == DataType::FLOAT16) {
                 ok = FastllmCudaHalfMergeMOEGGUFShardedGrouped(
                     *input, *w1, *accum, *accum,
-                    curWeights.data(), wBatch,
+                    weightPtrs.data(), wBatch,
                     routeRows, routeScales, routePositions,
                     expertStarts, expertCounts,
                     batch, topk, totalTasks, maxExpertTasks, hidden, inter,
@@ -4020,7 +4040,7 @@ auto st = std::chrono::system_clock::now();
             } else if (input->dataType == DataType::BFLOAT16) {
                 ok = FastllmCudaBFloat16MergeMOEGGUFShardedGrouped(
                     *input, *w1, *accum, *accum,
-                    curWeights.data(), wBatch,
+                    weightPtrs.data(), wBatch,
                     routeRows, routeScales, routePositions,
                     expertStarts, expertCounts,
                     batch, topk, totalTasks, maxExpertTasks, hidden, inter,
@@ -4028,6 +4048,14 @@ auto st = std::chrono::system_clock::now();
             }
             if (!ok) {
                 printf("Warning: Sharded GGUF MoE failed on GPU %d\n", deviceId);
+            }
+
+            // Free local weight copies
+            for (int i = 0; i < wBatch && i < (int)localWeights.size(); i++) {
+                if (localWeights[i].cudaData) {
+                    FastllmCudaFree(localWeights[i].cudaData);
+                    localWeights[i].cudaData = nullptr;
+                }
             }
         }
     };
@@ -4281,12 +4309,13 @@ auto st = std::chrono::system_clock::now();
                                 }
                             }
 
-                            // Ensure input replicated on all devices
+                            // Ensure input replicated on all devices.
+                            // Must copy data so each GPU has a local copy for fast kernel access.
                             bool inputReplicated = input.IsTensorParallelReplicated();
                             if (inputReplicated) {
                                 EnsureReplicatedMultiCudaTensor(input, devices, true);
                             } else {
-                                CopyToMultiDevices(input, devices, false);
+                                CopyToMultiDevices(input, devices, true);
                             }
 
                             // Per-GPU accumulators and intermediate buffers
