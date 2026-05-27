@@ -486,6 +486,22 @@ bool FastllmCudaBFloat16MergeMOEGGUFGroupedIndexed(const fastllm::Data &input, f
                                                     int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter,
                                                     const std::vector<int> &activeExperts);
 
+// Column-sharded GGUF MoE (8-GPU TP): each GPU computes 1/gpuCount of intermediate columns
+bool FastllmCudaHalfMergeMOEGGUFShardedGrouped(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
+                                                fastllm::Data **weights, int weightsBatch,
+                                                const int *routeRows, const float *routeScales,
+                                                const int *routePositions, const int *expertStarts, const int *expertCounts,
+                                                int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter,
+                                                const std::vector<int> &activeExperts,
+                                                int gpuId, int gpuCount);
+bool FastllmCudaBFloat16MergeMOEGGUFShardedGrouped(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
+                                                    fastllm::Data **weights, int weightsBatch,
+                                                    const int *routeRows, const float *routeScales,
+                                                    const int *routePositions, const int *expertStarts, const int *expertCounts,
+                                                    int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter,
+                                                    const std::vector<int> &activeExperts,
+                                                    int gpuId, int gpuCount);
+
 bool FastllmCudaHalfMatMulFloat16Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 
 void FastllmResetLogitsOfEOS(int batch, fastllm::Data *logits, const std::vector<int> res_lenght, 

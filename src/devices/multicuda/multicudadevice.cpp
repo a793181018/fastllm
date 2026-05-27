@@ -3952,6 +3952,86 @@ auto st = std::chrono::system_clock::now();
         }
     };
 
+    // Sharded GGUF MoE op: each GPU computes 1/gpuCount of intermediate columns
+    struct MultiCudaDoShardedMergeMOEOp : MultiThreadBaseOp {
+        int gpuId, gpuCount;
+        Data *input; Data *w1; Data *accum;
+        Data &output;
+        Data **weights;  // DoCudaMergeMOE-format: [0]=shared_gateup, [1]=shared_down, [2]=e0_gateup, [3]=e0_down, ...
+        const int *routeRows; const float *routeScales; const int *routePositions;
+        const int *expertStarts; const int *expertCounts;
+        int batch, topk, totalTasks, maxExpertTasks, hidden, inter;
+        const std::vector<int> activeExperts;
+        int deviceId;
+
+        MultiCudaDoShardedMergeMOEOp(int gpuId, int gpuCount,
+            Data *input, Data *w1, Data *accum, Data &output,
+            Data **weights,
+            const int *routeRows, const float *routeScales, const int *routePositions,
+            const int *expertStarts, const int *expertCounts,
+            int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter,
+            const std::vector<int> &activeExperts, int deviceId)
+            : gpuId(gpuId), gpuCount(gpuCount),
+              input(input), w1(w1), accum(accum), output(output),
+              weights(weights),
+              routeRows(routeRows), routeScales(routeScales), routePositions(routePositions),
+              expertStarts(expertStarts), expertCounts(expertCounts),
+              batch(batch), topk(topk), totalTasks(totalTasks), maxExpertTasks(maxExpertTasks),
+              hidden(hidden), inter(inter),
+              activeExperts(activeExperts), deviceId(deviceId) {}
+
+        void Run() {
+            FastllmCudaSetDevice(deviceId);
+
+            // Build per-GPU weight vectors for the sharded function.
+            // The sharded function expects: weightsBatch = (numExperts+1)*2
+            // weights[0],weights[1] = placeholder (nullptr, not used since shared expert
+            // is handled separately by the model), weights[(n+1)*2] = expert n gateup.
+            // We build curWeights as a copy of the original weights pointer array.
+            int numExperts = (int)activeExperts.size() > 0 ? (activeExperts.back() + 1) : 0;
+            int wBatch = (numExperts + 1) * 2;
+            std::vector<Data*> curWeights(wBatch, nullptr);
+            // Copy all expert weights at the correct positions
+            for (int i = 0; i < wBatch && i < 2000; i++) {
+                curWeights[i] = weights[i];
+            }
+
+            // w1 will hold partial swiglu output [totalTasks, interSlice]
+            w1->dataDevice = DataDevice::CUDA;
+            w1->dataType = input->dataType;
+            w1->Resize({totalTasks, inter / gpuCount});
+            w1->Allocate(false);
+
+            // accum will hold per-GPU accumulator [batch, hidden]
+            accum->dataDevice = DataDevice::CUDA;
+            accum->dataType = input->dataType;
+            accum->Resize({batch, hidden});
+            accum->Allocate(false);
+
+            bool ok = false;
+            if (input->dataType == DataType::FLOAT16) {
+                ok = FastllmCudaHalfMergeMOEGGUFShardedGrouped(
+                    *input, *w1, *accum, *accum,
+                    curWeights.data(), wBatch,
+                    routeRows, routeScales, routePositions,
+                    expertStarts, expertCounts,
+                    batch, topk, totalTasks, maxExpertTasks, hidden, inter,
+                    activeExperts, gpuId, gpuCount);
+            } else if (input->dataType == DataType::BFLOAT16) {
+                ok = FastllmCudaBFloat16MergeMOEGGUFShardedGrouped(
+                    *input, *w1, *accum, *accum,
+                    curWeights.data(), wBatch,
+                    routeRows, routeScales, routePositions,
+                    expertStarts, expertCounts,
+                    batch, topk, totalTasks, maxExpertTasks, hidden, inter,
+                    activeExperts, gpuId, gpuCount);
+            }
+            if (!ok) {
+                printf("Warning: Sharded GGUF MoE failed on GPU %d\n", deviceId);
+            }
+        }
+    };
+
     struct MultiCudaCpuDoMergeMOEOp : MultiThreadBaseOp {
         uint8_t *oriCpuInput, *partOutput;
         Data *input;
@@ -4121,11 +4201,180 @@ auto st = std::chrono::system_clock::now();
             (MoeGateType) intParams.find("gateType")->second : MoeGateSwiglu;
         
         int n = index.dims[0];
-        int topk = index.dims[1];        
+        int topk = index.dims[1];
         std::vector <int> devices;
         std::map <int, int> ratios;
         FastllmGetMulticudaDeviceAndRatio(devices, ratios, false);
         int wBatch = intParams.find("weights___batch") != intParams.end() ? intParams.find("weights___batch")->second : (topk + 1) * 2;
+
+        // ---- Sharded GGUF fast-path (column-sharded, AllReduce) ----
+        // This path keeps Q5_K weights replicated on all GPUs. Each GPU computes
+        // 1/gpuCount columns, then NCCL AllReduce combines partial results.
+        {
+            int batch = input.dims[0];
+            int hidden = input.dims.back();
+            if (batch > 1 && devices.size() >= 2 && !(wBatch & 1) &&
+                weights[0] == nullptr && weights[2] != nullptr &&
+                weights[2]->ggmlType == GGML_TYPE_Q5_K) {
+
+                // Validate: all expert weights are Q5_K GGUF
+                // weights[(e+1)*2] = expert e gateup, weights[(e+1)*2+1] = expert e down
+                int experts = wBatch / 2 - 1;
+                bool allQ5 = true;
+                for (int e = 0; e < experts; e++) {
+                    Data *gate = weights[(e + 1) * 2];
+                    Data *down = weights[(e + 1) * 2 + 1];
+                    if (!gate || !gate->cudaData || gate->ggmlType != GGML_TYPE_Q5_K ||
+                        !down || !down->cudaData || down->ggmlType != GGML_TYPE_Q5_K ||
+                        gate->dims.size() != 2 || down->dims.size() != 2 ||
+                        gate->dims[1] != hidden || gate->dims[0] != down->dims[1] * 2 ||
+                        down->dims[0] != hidden) {
+                        allQ5 = false; break;
+                    }
+                }
+                if (allQ5 && experts > 0) {
+                    int inter = weights[3]->dims[1];
+                    if (inter % devices.size() == 0 && (inter / devices.size()) % 16 == 0) {
+
+                        // Build routing metadata on CPU
+                        index.ToDevice(DataDevice::CPU);
+                        ToDataType(index, DataType::INT32);
+                        score.ToDevice(DataDevice::CPU);
+                        ToDataType(score, DataType::FLOAT32);
+                        int32_t *indexData = (int32_t*)index.cpuData;
+                        float *scoreData = (float*)score.cpuData;
+
+                        std::vector<int> expertCounts(experts, 0);
+                        for (int b = 0; b < batch; b++) {
+                            for (int j = 0; j < topk; j++) {
+                                int e = indexData[b * topk + j];
+                                if (e >= 0 && e < experts) expertCounts[e]++;
+                            }
+                        }
+
+                        std::vector<int> expertStarts(experts, 0);
+                        int totalTasks = 0, maxExpertTasks = 0;
+                        for (int e = 0; e < experts; e++) {
+                            expertStarts[e] = totalTasks;
+                            totalTasks += expertCounts[e];
+                            if (expertCounts[e] > maxExpertTasks) maxExpertTasks = expertCounts[e];
+                        }
+
+                        if (totalTasks > 0 && maxExpertTasks > 0) {
+                            std::vector<int> activeExperts;
+                            for (int e = 0; e < experts; e++) {
+                                if (expertCounts[e] > 0) activeExperts.push_back(e);
+                            }
+
+                            std::vector<int> offsets = expertStarts;
+                            std::vector<int> routeRows(totalTasks);
+                            std::vector<float> routeScales(totalTasks);
+                            std::vector<int> routePositions((size_t)batch * topk);
+                            for (int b = 0; b < batch; b++) {
+                                for (int j = 0; j < topk; j++) {
+                                    int e = indexData[b * topk + j];
+                                    if (e < 0 || e >= experts) continue;
+                                    int pos = offsets[e]++;
+                                    routeRows[pos] = b;
+                                    routeScales[pos] = scoreData[b * topk + j];
+                                    routePositions[b * topk + j] = pos;
+                                }
+                            }
+
+                            // Ensure input replicated on all devices
+                            bool inputReplicated = input.IsTensorParallelReplicated();
+                            if (inputReplicated) {
+                                EnsureReplicatedMultiCudaTensor(input, devices, true);
+                            } else {
+                                CopyToMultiDevices(input, devices, false);
+                            }
+
+                            // Per-GPU accumulators and intermediate buffers
+                            std::vector<Data> perGpuAccum(devices.size());
+                            std::vector<Data> perGpuW1(devices.size());
+                            Data &curOutput = *(datas.find("curOutput")->second);
+
+                            // Launch per-GPU sharded kernels
+                            auto *pool = fastllm::GetAlivePool();
+                            std::vector<fastllm::MultiThreadBaseOp*> ops;
+                            int rootDeviceId = devices[0];
+                            int gpuCount = (int)devices.size();
+
+                            for (int i = 0; i < devices.size(); i++) {
+                                int deviceId = devices[i];
+                                std::string specialId;
+                                int mallocType;
+                                DeviceGetInfos(deviceId, specialId, mallocType);
+                                if (specialId != "cpu") {
+                                    auto *op = new MultiCudaDoShardedMergeMOEOp(
+                                        i, gpuCount,
+                                        input.multiDeviceDatas[deviceId],
+                                        &perGpuW1[i],
+                                        &perGpuAccum[i],
+                                        output, weights,
+                                        routeRows.data(), routeScales.data(), routePositions.data(),
+                                        expertStarts.data(), expertCounts.data(),
+                                        batch, topk, totalTasks, maxExpertTasks, hidden, inter,
+                                        activeExperts, deviceId);
+                                    ops.push_back(op);
+                                }
+                            }
+
+                            auto temp = pool->curActivateThreadInterval;
+                            pool->curActivateThreadInterval = std::make_pair(ops.size(), pool->threads.size());
+                            for (int i = 0; i < ops.size(); i++) {
+                                pool->PushOp(i, ops[i]);
+                            }
+                            pool->curActivateThreadInterval = temp;
+
+                            for (int i = 0; i < ops.size(); i++) {
+                                pool->Wait(i);
+                                delete ops[i];
+                            }
+
+                            // NCCL AllReduce: merge per-GPU partial accumulators into output
+                            FastllmCudaSetDevice(devices[0]);
+                            output.Resize({batch, hidden});
+                            output.Allocate();
+
+                            for (int i = 0; i < devices.size(); i++) {
+                                int deviceId = devices[i];
+                                std::string sid; int mtype;
+                                DeviceGetInfos(deviceId, sid, mtype);
+                                if (sid != "cpu" && perGpuAccum[i].cudaData) {
+                                    FastllmCudaSetDevice(deviceId);
+                                    Data *localAccum = &perGpuAccum[i];
+                                    int count = batch * hidden;
+
+                                    if (input.dataType == DataType::BFLOAT16) {
+                                        float *f32Buf = (float*)FastllmCudaMalloc((size_t)count * sizeof(float));
+                                        FastllmCudaBFloat16ToFloat32(localAccum->cudaData, f32Buf, count);
+                                        FastllmNcclAllReduce(f32Buf, f32Buf, count, 0/*float32*/, deviceId);
+                                        if (deviceId == rootDeviceId) {
+                                            FastllmCudaFloat32ToBFloat16(f32Buf, output.cudaData, count);
+                                        }
+                                        FastllmCudaFree(f32Buf);
+                                    } else {
+                                        if (deviceId == rootDeviceId) {
+                                            FastllmNcclAllReduce(localAccum->cudaData, output.cudaData, count, 7/*float16*/, deviceId);
+                                        } else {
+                                            FastllmNcclAllReduce(localAccum->cudaData, localAccum->cudaData, count, 7/*float16*/, deviceId);
+                                        }
+                                    }
+                                }
+                            }
+
+                            FastllmCudaSetDevice(devices[0]);
+                            if (inputReplicated) {
+                                RefreshReplicatedMultiCudaTensor(output, devices);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // ---- End sharded GGUF fast-path ----
         if (!weights[2]->multiDeviceData) {
             Data empty;
             for (int i = 0; i < wBatch; i += 2) {

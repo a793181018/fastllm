@@ -2801,6 +2801,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         int inter = -1;
         for (int j = 0; j < topk; j++) {
             int expert = indexData[j];
+            g_moeProfilerCtx.RecordExpertIdUsage(expert, 1);
             int idx = expert + 1;
             if (idx < 0 || idx * 2 + 1 >= weightsBatch) {
                 return false;
@@ -3331,7 +3332,9 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                     if (expertTasks[i].size() == 0 || weights[i * 2] == nullptr) {
                         continue;
                     }
-                    g_moeProfilerCtx.RecordExpertTokens((int)expertTasks[i].size());
+                    int nTokens = (int)expertTasks[i].size();
+                    g_moeProfilerCtx.RecordExpertTokens(nTokens);
+                    g_moeProfilerCtx.RecordExpertIdUsage(i, nTokens);
 // ForceDeviceSync(); mergeMoeTimeCnt["expert_start"] += GetSpan(st, std::chrono::system_clock::now()); st = std::chrono::system_clock::now();
 
                     tempInput.Resize({(int)expertTasks[i].size(), tempInput.dims[1]});

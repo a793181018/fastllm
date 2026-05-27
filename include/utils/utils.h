@@ -6,6 +6,8 @@
 #ifndef FASTLLM_UTILS_H
 #define FASTLLM_UTILS_H
 
+#include <cstring>
+
 #include <cmath>
 #include <algorithm>
 #include <map>
@@ -416,6 +418,73 @@ namespace fastllm {
         return sum;
     }
 #endif
+
+// Cross-layer MoE profiling context (model layer sets accumTimes, CUDA layer writes to it)
+// Uses raw chrono to avoid header dependency on ForceDeviceSync (which is CUDA-only).
+struct MoeProfilerCtx {
+    std::map<std::string, double>* accumTimes = nullptr;
+    std::chrono::system_clock::time_point subPhaseStart;
+    const char* currentSubPhase = nullptr;
+
+    // MoE expert token statistics (reset per MergeMOE call)
+    int moeExpertCalls = 0;
+    int moeSmallExpertCalls = 0;    // experts with < 64 tokens
+    int moeMinTokens = 0;
+    int moeMaxTokens = 0;
+    double moeTotalTokens = 0;
+
+    // Per-expert-ID token counters (accumulated across all MergeMOE calls)
+    // Index = expert ID within routing table. Use int64_t for large counts.
+    static constexpr int MAX_EXPERTS = 512;
+    int64_t expertTokenCounts[MAX_EXPERTS] = {};
+
+    void ResetStats() {
+        moeExpertCalls = 0;
+        moeSmallExpertCalls = 0;
+        moeMinTokens = 0;
+        moeMaxTokens = 0;
+        moeTotalTokens = 0;
+    }
+
+    void ResetExpertCounts() {
+        memset(expertTokenCounts, 0, sizeof(expertTokenCounts));
+    }
+
+    void RecordExpertTokens(int nTokens) {
+        moeExpertCalls++;
+        moeTotalTokens += nTokens;
+        if (nTokens < 64) moeSmallExpertCalls++;
+        if (moeMinTokens == 0 || nTokens < moeMinTokens) moeMinTokens = nTokens;
+        if (nTokens > moeMaxTokens) moeMaxTokens = nTokens;
+    }
+
+    void RecordExpertIdUsage(int expertId, int nTokens) {
+        if (expertId >= 0 && expertId < MAX_EXPERTS) {
+            expertTokenCounts[expertId] += nTokens;
+        }
+    }
+
+    void SwitchSubPhase(const char* name) {
+        if (!accumTimes) return;
+        auto now = std::chrono::system_clock::now();
+        if (currentSubPhase) {
+            double elapsed = std::chrono::duration<double>(now - subPhaseStart).count();
+            (*accumTimes)[currentSubPhase] += elapsed;
+        }
+        subPhaseStart = now;
+        currentSubPhase = name;
+    }
+
+    void EndSubPhase() {
+        if (!accumTimes || !currentSubPhase) return;
+        auto now = std::chrono::system_clock::now();
+        double elapsed = std::chrono::duration<double>(now - subPhaseStart).count();
+        (*accumTimes)[currentSubPhase] += elapsed;
+        currentSubPhase = nullptr;
+    }
+};
+inline thread_local MoeProfilerCtx g_moeProfilerCtx;
+
 }
 
 #endif //FASTLLM_UTILS_H

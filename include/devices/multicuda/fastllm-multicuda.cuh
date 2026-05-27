@@ -18,6 +18,8 @@ bool FastllmInitNccl(const std::vector<int>& devices);
 void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int deviceId);
 void FastllmNcclAllReduce(void* data, void* dest, int count, int dataType, int deviceId);
 void FastllmCudaSyncDevice(int deviceId);
+void FastllmCudaBFloat16ToFloat32(const void *src, void *dst, int count);
+void FastllmCudaFloat32ToBFloat16(const void *src, void *dst, int count);
 
 std::vector <int> FastllmMultiCudaGetSplitPoints(std::vector <int> &multiCudaCurrentDevices, std::map <int, int> &multiCudaCurrentRatios, int total, int unit);
 void FastllmGetMulticudaDeviceAndRatio(std::vector <int> &devices, std::map <int, int> &ratios, bool noSpecial);

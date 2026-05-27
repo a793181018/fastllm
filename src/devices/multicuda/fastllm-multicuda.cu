@@ -1137,3 +1137,31 @@ void FastllmNcclAllReduce(void* data, void* dest, int count, int dataType, int d
         printf("Error: ncclAllReduce failed on device %d: %s\n", deviceId, ncclGetErrorString(res));
     }
 }
+
+// ---- BF16 <-> Float32 conversion kernels (for P100 NCCL AllReduce) ----
+
+__global__ void BFloat16ToFloat32Kernel(const __nv_bfloat16 *bfloatData, float *floatData, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        floatData[i] = __bfloat162float(bfloatData[i]);
+    }
+}
+
+__global__ void Float32ToBFloat16Kernel(const float *floatData, __nv_bfloat16 *bfloatData, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        bfloatData[i] = __float2bfloat16_rn(floatData[i]);
+    }
+}
+
+void FastllmCudaBFloat16ToFloat32(const void *src, void *dst, int count) {
+    int block = 256;
+    int grid = (count + block - 1) / block;
+    BFloat16ToFloat32Kernel<<<grid, block>>>((const __nv_bfloat16*)src, (float*)dst, count);
+}
+
+void FastllmCudaFloat32ToBFloat16(const void *src, void *dst, int count) {
+    int block = 256;
+    int grid = (count + block - 1) / block;
+    Float32ToBFloat16Kernel<<<grid, block>>>((const float*)src, (__nv_bfloat16*)dst, count);
+}
